@@ -670,6 +670,7 @@ function App() {
   const pagesActive = isMobile && !pagesView // phone, normal view: A4 sheets as wide as the screen
   const wordLayout = isMobile && pagesView // phone, Page layout: real A4 sheets shrunk to fit, like Word's Print Layout
   const [fitScale, setFitScale] = useState(1)
+  const [sheetW, setSheetW] = useState(0) // phone normal view: page width at 100%, so pinch zoom enlarges the whole page
   // one way to change zoom: snaps to 5%, stays within 50-200%, flashes the % badge
   const changeZoom = useCallback((next) => {
     setZoom(prev => {
@@ -1227,6 +1228,20 @@ function App() {
     return () => ro.disconnect()
   }, [wordLayout, appView, activeId, pageWidthPx])
 
+  useEffect(() => {
+    if (!pagesActive || appView !== 'editor') return undefined
+    const el = canvasRef.current
+    if (!el) return undefined
+    const measure = () => {
+      const cs = getComputedStyle(el)
+      setSheetW(el.clientWidth - parseFloat(cs.paddingLeft || 0) - parseFloat(cs.paddingRight || 0))
+    }
+    measure()
+    const ro = new ResizeObserver(measure)
+    ro.observe(el)
+    return () => ro.disconnect()
+  }, [pagesActive, appView, activeId, theme])
+
   useEffect(() => { zoomRef.current = zoom }, [zoom])
 
   // Backspace at the edge of a page. Phone keyboards often send no usable keydown (key "Unidentified"),
@@ -1237,26 +1252,41 @@ function App() {
     document.addEventListener('beforeinput', onBeforeInput, true)
     return () => document.removeEventListener('beforeinput', onBeforeInput, true)
   }, [])
+  // pinch with two fingers to zoom the page (like Word and Samsung Notes); Ctrl + wheel on a computer.
+  // The spot between your fingers stays put while you zoom.
+  const pinchRef = useRef(null)
   useEffect(() => {
     const el = canvasRef.current
-    if (appView !== 'editor' || !el || pagesActive) return undefined
+    if (appView !== 'editor' || !el) return undefined
+    const minZoom = pagesActive ? 100 : 50 // screen-wide pages: zooming out past the screen width isn't useful
     let startDist = 0
     let startZoom = 100
     const dist = (t) => Math.hypot(t[0].clientX - t[1].clientX, t[0].clientY - t[1].clientY)
+    const mid = (t) => {
+      const r = el.getBoundingClientRect()
+      return { x: (t[0].clientX + t[1].clientX) / 2 - r.left, y: (t[0].clientY + t[1].clientY) / 2 - r.top }
+    }
     const onStart = (e) => {
-      if (e.touches.length === 2) { startDist = dist(e.touches); startZoom = zoomRef.current } else startDist = 0
+      if (e.touches.length === 2) {
+        startDist = dist(e.touches); startZoom = zoomRef.current
+        const m = mid(e.touches)
+        pinchRef.current = { startZoom, sx: el.scrollLeft + m.x, sy: el.scrollTop + m.y, mx: m.x, my: m.y }
+      } else startDist = 0
     }
     const onMove = (e) => {
       if (e.touches.length !== 2 || !startDist) return
       e.preventDefault()
-      changeZoom(startZoom * (dist(e.touches) / startDist))
+      const m = mid(e.touches)
+      if (pinchRef.current) { pinchRef.current.mx = m.x; pinchRef.current.my = m.y }
+      changeZoom(Math.max(minZoom, startZoom * (dist(e.touches) / startDist)))
     }
-    const onEnd = (e) => { if (e.touches.length < 2) startDist = 0 }
+    const onEnd = (e) => { if (e.touches.length < 2) { startDist = 0; pinchRef.current = null } }
     const onWheel = (e) => {
       if (!(e.ctrlKey || e.metaKey)) return
       e.preventDefault()
-      changeZoom(z => z + (e.deltaY < 0 ? 10 : -10))
+      changeZoom(z => Math.max(minZoom, z + (e.deltaY < 0 ? 10 : -10)))
     }
+    if (zoomRef.current < minZoom) changeZoom(minZoom)
     el.addEventListener('touchstart', onStart, { passive: true })
     el.addEventListener('touchmove', onMove, { passive: false })
     el.addEventListener('touchend', onEnd, { passive: true })
@@ -1270,6 +1300,16 @@ function App() {
       el.removeEventListener('wheel', onWheel)
     }
   }, [appView, activeId, pagesActive, changeZoom])
+  useLayoutEffect(() => { // after a pinch step: scroll so the spot under the fingers is still under them
+    const p = pinchRef.current
+    const el = canvasRef.current
+    if (!p || !el || !p.startZoom) return
+    const k = zoom / p.startZoom
+    el.scrollLeft = p.sx * k - p.mx
+    el.scrollTop = p.sy * k - p.my
+  }, [zoom])
+  // phone: each entry, and each switch between the two page views, opens at 100%
+  useEffect(() => { if (isMobile) changeZoom(100) }, [isMobile, activeId, pagesView, changeZoom])
 
   const cycleTheme = () => setTheme(t => NEXT_THEME[t])
 
@@ -3227,7 +3267,7 @@ function App() {
                     {isMobile && activePages.length > 1 && (
                       <div className={pageHud ? 'sn-page-hud on' : 'sn-page-hud'} aria-hidden="true"><span>{activePageIndex + 1} / {activePages.length}</span></div>
                     )}
-                    <div className="canvas-stack" style={{ zoom: pagesActive ? undefined : wordLayout ? fitScale * zoom / 100 : zoom / 100 }}>
+                    <div className="canvas-stack" style={{ zoom: wordLayout ? fitScale * zoom / 100 : zoom / 100, width: pagesActive && sheetW ? sheetW : undefined }}>
                       {activePages.map((page, index) => (
                         <div
                           key={page.id}
@@ -6487,7 +6527,7 @@ button.note-card-open {
   border: none; background: var(--paper); color: var(--paper-text); box-shadow: 0 1px 3px rgba(0, 0, 0, 0.18);
 }
 .device.is-mobile .app.app .canvas.pages-view .new-page-btn svg { width: 22px; height: 22px; }
-.sn-page-hud { position: sticky; top: 12px; height: 0; z-index: 6; align-self: center; pointer-events: none; }
+.sn-page-hud { position: sticky; top: 12px; left: 0; height: 0; z-index: 6; align-self: center; pointer-events: none; }
 .sn-page-hud span {
   display: inline-block; transform: translateX(-50%); position: relative; left: 50%;
   padding: 5px 12px; border-radius: 14px; background: rgba(48, 48, 50, 0.94); color: #fff; box-shadow: 0 1px 4px rgba(0, 0, 0, 0.3);
@@ -7705,6 +7745,24 @@ mark.search-hit { background: rgba(250, 204, 21, 0.55); color: inherit; border-r
 }
 .device.is-mobile .app.app.word-layout .canvas.word-layout .new-page-btn svg { width: 22px; height: 22px; }
 .app.cloud .canvas.word-layout { background: transparent; }
+
+/* phone normal view: pinch-zoomed pages scroll sideways as well as up and down */
+.device.is-mobile .app.app .canvas.pages-view { display: block; overflow: auto; }
+.device.is-mobile .app.app .canvas.pages-view .canvas-stack { flex: none; margin: 0; }
+/* cloud theme: the wallpaper shows around the pages in the phone editor, like before */
+.device.is-mobile .app.cloud.app .canvas.pages-view,
+.device.is-mobile .app.cloud.app.word-layout .canvas.word-layout { background: transparent; }
+.device.is-mobile .app.cloud.app .canvas.pages-view { padding: 6px 6px 20px; }
+.device.is-mobile .app.cloud.app .canvas.pages-view .canvas-stack { gap: 12px; }
+.device.is-mobile .app.cloud.app .canvas.pages-view .canvas-page.canvas-page,
+.device.is-mobile .app.cloud.app .canvas.pages-view .canvas-page.canvas-page.is-current {
+  border: 1px solid rgba(255, 255, 255, 0.9); border-radius: 18px;
+  box-shadow: 0 22px 50px -14px rgba(20, 46, 80, 0.55), 0 3px 8px rgba(20, 46, 80, 0.1);
+}
+.device.is-mobile .app.cloud.app .canvas.pages-view .new-page-btn,
+.device.is-mobile .app.cloud.app.word-layout .canvas.word-layout .new-page-btn { background: rgba(255, 250, 244, 0.92); box-shadow: 0 6px 16px -6px rgba(20, 46, 80, 0.55); }
+.device.is-mobile .app.app .canvas.pages-view .sn-page-hud,
+.device.is-mobile .app.app .canvas.word-layout .sn-page-hud { width: 100%; }
 `
 
 export default App
