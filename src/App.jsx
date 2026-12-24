@@ -418,11 +418,20 @@ const M_SHEET_TABS = [
 
 const NAV = { ALL: 'all', OLD: 'old', FAVORITES: 'favorites', TRASH: 'trash' }
 
+// Recently deleted: entries wait here this long before they're removed for good, like on phones
+const KEEP_DELETED_DAYS = 30
+const DAY_MS = 24 * 60 * 60 * 1000
+function deletedDaysLeft(f) {
+  const left = Math.ceil(((f.trashedAt ?? f.updatedAt ?? Date.now()) + KEEP_DELETED_DAYS * DAY_MS - Date.now()) / DAY_MS)
+  return Math.max(1, Math.min(KEEP_DELETED_DAYS, left))
+}
+const daysLeftLabel = (f) => { const d = deletedDaysLeft(f); return d === 1 ? '1 day left' : `${d} days left` }
+
 function navLabel(navFilter, folders) {
   if (navFilter === NAV.ALL) return 'All entries'
   if (navFilter === NAV.OLD) return 'Old entries'
   if (navFilter === NAV.FAVORITES) return 'Favorites'
-  if (navFilter === NAV.TRASH) return 'Trash'
+  if (navFilter === NAV.TRASH) return 'Recently deleted'
   const folder = folders.find(f => f.id === navFilter)
   return folder ? folder.name : 'All entries'
 }
@@ -817,6 +826,10 @@ function App() {
         if (typeof parsed.foldersExpanded === 'boolean') finalExpanded = parsed.foldersExpanded
       }
       // notes pointing at a folder that no longer exists would vanish from every folder: re-home them
+      // entries in Recently deleted for more than 30 days are removed for good
+      const purgeBefore = Date.now() - KEEP_DELETED_DAYS * DAY_MS
+      const kept = finalFiles.filter(f => !(f.trashed && (f.trashedAt ?? f.updatedAt ?? Date.now()) < purgeBefore))
+      finalFiles = kept.length ? kept : [makeFile({ name: 'Untitled' })]
       const knownFolders = new Set(finalFolders.map(f => f.id))
       finalFiles = finalFiles.map(f => (knownFolders.has(f.folder) ? f : { ...f, folder: finalFolders[0].id }))
       if (!cancelled) {
@@ -1783,7 +1796,7 @@ function App() {
     el.style.translate = `${-wrap.offsetWidth - 12}px 0`
     await new Promise(done => setTimeout(done, 230))
     if (isTrashView) {
-      const ok = await askConfirm('Delete forever?', `\u201c${f.name || 'Untitled'}\u201d will be permanently deleted. This can\u2019t be undone.`, { danger: true, confirmLabel: 'Delete forever' })
+      const ok = await askConfirm('Delete forever?', `\u201c${cardTitleOf(f)}\u201d will be permanently deleted. This can\u2019t be undone.`, { danger: true, confirmLabel: 'Delete forever' })
       if (!ok) {
         delete el.dataset.deleting
         delete wrap.dataset.armed
@@ -1800,7 +1813,27 @@ function App() {
     await collapse?.finished.catch(() => {})
     deleteFile(f.id)
     if (isTrashView) setToast('Deleted forever')
-    else { setToast(''); setUndo({ id: f.id, name: f.name || 'Untitled' }) }
+    else { setToast(''); setUndo({ id: f.id, name: cardTitleOf(f) }) }
+  }
+  // Recently deleted: slide the card right off the row and put the entry back
+  const swipeRestore = async (f, el) => {
+    const wrap = el?.parentElement
+    if (!wrap || el.dataset.deleting) return
+    el.dataset.deleting = '1'
+    openSwipeRef.current = null
+    wrap.dataset.dir = 'right'
+    wrap.dataset.armed = '1'
+    el.style.transition = ''
+    el.style.translate = `${wrap.offsetWidth + 12}px 0`
+    await new Promise(done => setTimeout(done, 230))
+    try { navigator.vibrate?.(18) } catch { /* not supported */ }
+    const gap = parseFloat(getComputedStyle(wrap.parentElement).rowGap) || 0
+    const collapse = wrap.animate?.(
+      [{ height: `${wrap.offsetHeight}px`, opacity: 1 }, { height: '0px', opacity: 0, marginTop: `${-gap}px` }],
+      { duration: 200, easing: 'ease-in-out', fill: 'forwards' },
+    )
+    await collapse?.finished.catch(() => {})
+    restoreWithNote(f)
   }
   // slide the card all the way across, flip the star, then glide back into place
   const swipeStar = async (f, el) => {
@@ -1843,7 +1876,7 @@ function App() {
       sw.el.style.transition = 'none'
     }
     const width = sw.el.offsetWidth
-    sw.dx = Math.max(-width, Math.min(isTrashView ? 0 : width, sw.base + dx))
+    sw.dx = Math.max(-width, Math.min(width, sw.base + dx))
     // past halfway, letting go deletes (left) or stars (right): say so, with a small buzz
     const wrap = sw.el.parentElement
     const armed = sw.dx <= -width / 2 || sw.dx >= width / 2
@@ -1861,9 +1894,9 @@ function App() {
     lastSwipeAt.current = nowMs()
     sw.el.style.transition = ''
     if (sw.dx <= -sw.el.offsetWidth / 2) { swipeDelete(f, sw.el); return }
-    if (sw.dx >= sw.el.offsetWidth / 2 && !isTrashView) { swipeStar(f, sw.el); return }
+    if (sw.dx >= sw.el.offsetWidth / 2) { if (isTrashView) swipeRestore(f, sw.el); else swipeStar(f, sw.el); return }
     if (sw.dx < -SWIPE_W / 2) { sw.el.style.translate = `${-SWIPE_W}px 0`; openSwipeRef.current = { id: sw.id, el: sw.el, dx: -SWIPE_W }; return }
-    if (sw.dx > SWIPE_W / 2 && !isTrashView) { sw.el.style.translate = `${SWIPE_W}px 0`; openSwipeRef.current = { id: sw.id, el: sw.el, dx: SWIPE_W }; return }
+    if (sw.dx > SWIPE_W / 2) { sw.el.style.translate = `${SWIPE_W}px 0`; openSwipeRef.current = { id: sw.id, el: sw.el, dx: SWIPE_W }; return }
     sw.el.style.translate = ''
     openSwipeRef.current = null
     releaseDir(sw.el)
@@ -1912,6 +1945,16 @@ function App() {
   }
 
   const restoreFile = (id) => setFiles(prev => prev.map(f => (f.id === id ? { ...f, trashed: false, trashedAt: null } : f)))
+  // put a deleted entry back where it was, and say where that is
+  const restoreWithNote = (f) => {
+    restoreFile(f.id)
+    const where = folders.find(x => x.id === f.folder)?.name
+    setToast(where ? `Restored to ${where}` : 'Restored')
+  }
+  const askRestore = async (f) => {
+    const ok = await askConfirm('Restore this entry?', `\u201c${cardTitleOf(f)}\u201d will go back to your entries.`, { confirmLabel: 'Restore' })
+    if (ok) restoreWithNote(f)
+  }
   const toggleFavorite = (id) => setFiles(prev => prev.map(f => (f.id === id ? { ...f, favorite: !f.favorite } : f)))
 
   const toggleSelect = (id) => {
@@ -1936,7 +1979,9 @@ function App() {
   }
 
   const restoreSelected = () => {
+    const n = selectedIds.size
     setFiles(prev => prev.map(f => (selectedIds.has(f.id) ? { ...f, trashed: false, trashedAt: null } : f)))
+    if (n) setToast(n === 1 ? 'Restored' : `${n} entries restored`)
     setSelectedIds(new Set())
     setSelectionMode(false)
   }
@@ -2027,7 +2072,12 @@ function App() {
     if (navFilter === folder.id) setNavFilter(NAV.ALL)
   }
 
-  const emptyTrash = () => {
+  const emptyTrash = async () => {
+    const n = files.filter(f => f.trashed).length
+    if (!n) return
+    const ok = await askConfirm('Delete all forever?', `${n === 1 ? 'The entry' : `All ${n} entries`} in Recently deleted will be permanently deleted. This can\u2019t be undone.`, { danger: true, confirmLabel: 'Delete forever' })
+    if (!ok) return
+    setToast('Deleted forever')
     setFiles(prev => {
       const next = prev.filter(f => !f.trashed)
       return next.length ? next : [makeFile({ name: 'Untitled' })]
@@ -2380,7 +2430,7 @@ function App() {
                         </button>
                         <button className={navFilter === NAV.TRASH ? 'rail-nav-item active' : 'rail-nav-item'} onClick={() => goToNav(NAV.TRASH)}>
                           <span className="rail-nav-icon"><Trash2 size={16} /></span>
-                          <span className="rail-nav-label">Trash</span>
+                          <span className="rail-nav-label">Recently deleted</span>
                         </button>
                       </nav>
 
@@ -2447,7 +2497,7 @@ function App() {
                           <div className="kebab-dropdown m-gear-menu">
                             {mobileSeg !== 'folders' && <button onClick={() => { setSelectionMode(true); setSelectedIds(new Set()); setGearOpen(false) }}><CheckSquare size={16} /> Select entries</button>}
                             <button onClick={() => { triggerImport(); setGearOpen(false) }}><Upload size={16} /> Import file</button>
-                            <button onClick={() => { goToNav(NAV.TRASH); setMobileSeg('entries'); setGearOpen(false) }}><Trash2 size={16} /> Trash{trashedCount ? ` (${trashedCount})` : ''}</button>
+                            <button onClick={() => { goToNav(NAV.TRASH); setMobileSeg('entries'); setGearOpen(false) }}><RotateCcw size={16} /> Recently deleted{trashedCount ? ` (${trashedCount})` : ''}</button>
                             <div className="kebab-divider" />
                             <button aria-pressed={sortMode === 'recent'} onClick={() => { setSortMode('recent'); setGearOpen(false) }}>Sort by date modified {sortMode === 'recent' && <Check size={15} className="m-menu-check" />}</button>
                             <button aria-pressed={sortMode === 'name'} onClick={() => { setSortMode('name'); setGearOpen(false) }}>Sort by name {sortMode === 'name' && <Check size={15} className="m-menu-check" />}</button>
@@ -2465,7 +2515,7 @@ function App() {
                             {isTrashView && (
                               <>
                                 <div className="kebab-divider" />
-                                <button className="danger" onClick={() => { emptyTrash(); setGearOpen(false) }}><Trash2 size={16} /> Empty trash</button>
+                                <button className="danger" onClick={() => { setGearOpen(false); emptyTrash() }}><Trash2 size={16} /> Delete all forever</button>
                               </>
                             )}
                           </div>
@@ -2473,10 +2523,20 @@ function App() {
                       </div>
                     </div>
 
+                    {isTrashView && (
+                      <div className="m-rd-head">
+                        <div className="m-rd-top">
+                          <button className="m-rd-back" aria-label="Back to folders" onClick={() => { goToNav(NAV.ALL); setMobileSeg('folders') }}><ChevronLeft size={22} /></button>
+                          <h2 className="m-rd-title">Recently deleted</h2>
+                          {trashedCount > 0 && !selectionMode && <button className="m-pill-btn m-rd-select" onClick={() => { setSelectionMode(true); setSelectedIds(new Set()) }}>Select</button>}
+                        </div>
+                        <p className="m-rd-note">{`Deleted entries are kept here for ${KEEP_DELETED_DAYS} days, then removed for good. Swipe right or tap one to restore it.`}</p>
+                      </div>
+                    )}
                     <div className="m-search-row">
                       <div className="search-bar m-search">
                         <span className="search-icon"><SearchIcon size={16} /></span>
-                        <input type="search" enterKeyHint="search" autoComplete="off" value={search} onChange={(e) => setSearch(e.target.value)} onKeyDown={(e) => { if (e.key === 'Enter') e.currentTarget.blur() }} placeholder={isTrashView ? 'Search trash' : 'Search entries'} aria-label="Search entries" />
+                        <input type="search" enterKeyHint="search" autoComplete="off" value={search} onChange={(e) => setSearch(e.target.value)} onKeyDown={(e) => { if (e.key === 'Enter') e.currentTarget.blur() }} placeholder={isTrashView ? 'Search recently deleted' : 'Search entries'} aria-label="Search entries" />
                         {search && <button className="search-clear" aria-label="Clear search" onClick={() => setSearch('')}><X size={16} /></button>}
                       </div>
                     </div>
@@ -2517,7 +2577,7 @@ function App() {
                           { key: 'all', nav: NAV.ALL, icon: <LayoutGrid size={18} />, name: 'All', count: allCount },
                           { key: 'fav', nav: NAV.FAVORITES, icon: <Star size={18} />, name: 'Favorites', count: favoritesCount },
                           ...(oldCount ? [{ key: 'old', nav: NAV.OLD, icon: <File size={18} />, name: 'Old', count: oldCount }] : []),
-                          { key: 'trash', nav: NAV.TRASH, icon: <Trash2 size={18} />, name: 'Trash', count: trashedCount },
+                          { key: 'trash', nav: NAV.TRASH, icon: <RotateCcw size={18} />, name: 'Recently deleted', count: trashedCount },
                         ].map(row => (
                           <div key={row.key} role="listitem" className="mf-quick-item">
                             <button className="mf-tile" onClick={() => { goToNav(row.nav); setMobileSeg('entries'); setFoldersEditing(false) }}>
@@ -2655,7 +2715,7 @@ function App() {
                                 {isTrashView && (
                                   <>
                                     <div className="kebab-divider" />
-                                    <button className="danger" onClick={() => { emptyTrash(); setKebabOpen(false) }}>Empty trash</button>
+                                    <button className="danger" onClick={() => { setKebabOpen(false); emptyTrash() }}>Delete all forever</button>
                                   </>
                                 )}
                               </div>
@@ -2683,10 +2743,10 @@ function App() {
                           {search.trim() ? <SearchIcon size={24} /> : isTrashView ? <Trash2 size={24} /> : navFilter === NAV.FAVORITES ? <Star size={24} /> : <FileText size={24} />}
                         </span>
                         <p className="empty-state-title">
-                          {search.trim() ? 'No matches' : isTrashView ? 'Trash is empty' : navFilter === NAV.OLD ? 'No old entries' : navFilter === NAV.FAVORITES ? 'No favorites yet' : 'No entries here yet'}
+                          {search.trim() ? 'No matches' : isTrashView ? 'Nothing deleted recently' : navFilter === NAV.OLD ? 'No old entries' : navFilter === NAV.FAVORITES ? 'No favorites yet' : 'No entries here yet'}
                         </p>
                         <p className="empty-state-hint">
-                          {search.trim() ? 'Try a different word or clear the search.' : isTrashView ? 'Deleted entries stay here until you empty the trash.' : navFilter === NAV.OLD ? 'Entries from older versions will appear here.' : navFilter === NAV.FAVORITES ? 'Tap the star on an entry to keep it here.' : 'Start your first entry. It only takes a moment.'}
+                          {search.trim() ? 'Try a different word or clear the search.' : isTrashView ? `Entries you delete stay here for ${KEEP_DELETED_DAYS} days, so you can get them back.` : navFilter === NAV.OLD ? 'Entries from older versions will appear here.' : navFilter === NAV.FAVORITES ? 'Tap the star on an entry to keep it here.' : 'Start your first entry. It only takes a moment.'}
                         </p>
                         {!search.trim() && !isTrashView && navFilter !== NAV.OLD && navFilter !== NAV.FAVORITES && (
                           <button className="empty-cta" onClick={addFile}><Plus size={16} /> Write an entry</button>
@@ -2704,13 +2764,17 @@ function App() {
                             <div className="swipe-wrap">
                             {!selectionMode && (
                               <>
-                                {!isTrashView && (
+                                {isTrashView ? (
+                                  <button className="swipe-act swipe-fav swipe-restore" tabIndex={-1} aria-hidden="true" onClick={(e) => swipeRestore(f, e.currentTarget.parentElement.querySelector('.note-card'))}>
+                                    <RotateCcw size={20} /><span className="swipe-idle">Restore</span><span className="swipe-armed">Release to restore</span>
+                                  </button>
+                                ) : (
                                   <button className="swipe-act swipe-fav" tabIndex={-1} aria-hidden="true" onClick={() => { toggleFavorite(f.id); closeSwipe() }}>
                                     <Star size={20} fill={f.favorite ? 'currentColor' : 'none'} /><span className="swipe-idle">{f.favorite ? 'Unstar' : 'Star'}</span><span className="swipe-armed">{f.favorite ? 'Release to unstar' : 'Release to star'}</span>
                                   </button>
                                 )}
                                 <button className="swipe-act swipe-del" tabIndex={-1} aria-hidden="true" onClick={(e) => swipeDelete(f, e.currentTarget.parentElement.querySelector('.note-card'))}>
-                                  <Trash2 size={20} /><span className="swipe-idle">Delete</span><span className="swipe-armed">Release to delete</span>
+                                  <Trash2 size={20} /><span className="swipe-idle">{isTrashView ? 'Delete forever' : 'Delete'}</span><span className="swipe-armed">{isTrashView ? 'Release to delete forever' : 'Release to delete'}</span>
                                 </button>
                               </>
                             )}
@@ -2748,7 +2812,8 @@ function App() {
                                 if (Date.now() - lastSwipeAt.current < 350) return
                                 if (openSwipeRef.current) { closeSwipe(); return }
                                 if (selectionMode) toggleSelect(f.id)
-                                else if (!isTrashView) openFile(f.id)
+                                else if (isTrashView) askRestore(f)
+                                else openFile(f.id)
                               }}
                             >
                               {selectionMode && <span className={selected ? 'select-check on' : 'select-check'}>{selected && <Check size={12} strokeWidth={3} />}</span>}
@@ -2758,7 +2823,7 @@ function App() {
                                 </button>
                               )}
                               {!selectionMode && isTrashView && (
-                                <button className="note-card-restore" onClick={(e) => { e.stopPropagation(); restoreFile(f.id) }} title="Restore" aria-label={`Restore ${f.name || 'Untitled'}`}><RotateCcw size={13} /></button>
+                                <button className="note-card-restore" onClick={(e) => { e.stopPropagation(); restoreWithNote(f) }} title="Restore" aria-label={`Restore ${cardTitleOf(f)}`}><RotateCcw size={13} /><span className="m-restore-label">Restore</span></button>
                               )}
                               <div className="note-card-thumb">
                                 <span className="note-card-snippet">{searching ? highlightNodes(excerptOf(f, terms), terms) : (snippetOf(allHtml(f)) || 'A blank page, waiting...')}</span>
@@ -2769,7 +2834,7 @@ function App() {
                                 {f.favorite && !isTrashView && <span className="caption-star" aria-label="Favorite"><Star size={10} fill="currentColor" /></span>}
                               </button>
                               {!searching && cardPreviewOf(f) && <span className="m-card-preview">{cardPreviewOf(f)}</span>}
-                              <span className="m-card-sub">{f.trashed ? 'Deleted ' : ''}{[!f.trashed && folderName(f.folder), formatDate(f.trashed ? (f.trashedAt ?? f.updatedAt) : f.updatedAt)].filter(Boolean).join(' \u00b7 ')}</span>
+                              <span className="m-card-sub">{f.trashed ? daysLeftLabel(f) : [folderName(f.folder), formatDate(f.updatedAt)].filter(Boolean).join(' \u00b7 ')}</span>
                               {searching && bodyHit(f, terms) && <span className="m-card-hit">{highlightNodes(excerptOf(f, terms), terms)}</span>}
                               <span className="note-card-date">{formatDate(f.trashed ? (f.trashedAt ?? f.updatedAt) : f.updatedAt)}</span>
                               {!selectionMode && !isTrashView && (
@@ -2778,7 +2843,7 @@ function App() {
                                 </button>
                               )}
                               {!selectionMode && isTrashView && (
-                                <button className="note-card-delete" onClick={(e) => { e.stopPropagation(); deleteFile(f.id) }} title="Delete permanently" aria-label={`Delete ${f.name || 'Untitled'} permanently`}><X size={13} /></button>
+                                <button className="note-card-delete" onClick={async (e) => { e.stopPropagation(); if (await askConfirm('Delete forever?', `\u201c${cardTitleOf(f)}\u201d will be permanently deleted. This can\u2019t be undone.`, { danger: true, confirmLabel: 'Delete forever' })) { deleteFile(f.id); setToast('Deleted forever') } }} title="Delete forever" aria-label={`Delete ${cardTitleOf(f)} forever`}><X size={13} /></button>
                               )}
                             </div>
                             </div>
@@ -2798,7 +2863,7 @@ function App() {
                     {toast && <div className="toast" role="status" aria-live="polite">{toast}</div>}
                     {undo && !toast && (
                       <div className="toast undo-toast" role="status" aria-live="polite">
-                        <span><strong>“{undo.name}” moved to Trash</strong><small>Don’t worry, you can still get it back.</small></span>
+                        <span><strong>“{undo.name}” deleted</strong><small>{`It\u2019s in Recently deleted for ${KEEP_DELETED_DAYS} days.`}</small></span>
                         <button onClick={() => { restoreFile(undo.id); setUndo(null); setToast('Restored') }}>Undo</button>
                       </div>
                     )}
@@ -6269,6 +6334,7 @@ html:has(.app.dark), body:has(.app.dark) { background: #0a0f1e; }
 
 /* ============ ACCESSIBILITY & SHARED HELPERS ============ */
 .m-top, .m-search-row, .m-chips, .m-folders, .m-card-lead, .m-card-sub, .m-back, .m-format, .m-word-bar { display: none; }
+.m-rd-head, .m-restore-label { display: none; }
 .sr-only { position: absolute; width: 1px; height: 1px; margin: -1px; padding: 0; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; border: 0; }
 .m-folder-row .m-card-lead { display: flex; }
 
@@ -7807,6 +7873,25 @@ mark.search-hit { background: rgba(250, 204, 21, 0.55); color: inherit; border-r
 .device.is-mobile .app.cloud.app.word-layout .canvas.word-layout .new-page-btn { background: rgba(255, 250, 244, 0.92); box-shadow: 0 6px 16px -6px rgba(20, 46, 80, 0.55); }
 .device.is-mobile .app.app .canvas.pages-view .sn-page-hud,
 .device.is-mobile .app.app .canvas.word-layout .sn-page-hud { width: 100%; }
+/* Recently deleted (phone): a header that says how it works, a labelled Restore button, swipe right to restore */
+.device.is-mobile .m-rd-head { display: flex; flex-direction: column; gap: 6px; padding: 0 2px; margin-bottom: 12px; order: 1; flex: none; }
+.device.is-mobile .m-rd-top { display: flex; align-items: center; gap: 6px; }
+.device.is-mobile .m-rd-back {
+  display: flex; align-items: center; justify-content: center; width: 40px; height: 40px; margin-left: -8px;
+  border-radius: 50%; border: none; background: transparent; color: var(--text);
+}
+.device.is-mobile .m-rd-back:active { background: var(--pressed); }
+.device.is-mobile .m-rd-title { flex: 1; margin: 0; font-size: 26px; font-weight: 700; letter-spacing: -0.02em; color: var(--text); }
+.device.is-mobile .m-rd-note { margin: 0; font-size: 13.5px; line-height: 1.4; color: var(--text-muted); }
+.device.is-mobile .note-card .note-card-restore {
+  width: auto; height: 36px; padding: 0 12px 0 10px; margin: 0; gap: 6px; display: inline-flex; align-items: center;
+  border-radius: 18px; border-color: transparent; background: var(--accent); color: #fff; font-size: 13.5px; font-weight: 600;
+}
+.device.is-mobile .note-card .note-card-restore svg { width: 15px; height: 15px; }
+.device.is-mobile .note-card .m-restore-label { display: inline; }
+.device.is-mobile .note-card .note-card-delete { width: 36px; height: 36px; margin: 0 -4px 0 6px; }
+.device.is-mobile .swipe-fav.swipe-restore { background: #16a34a; }
+.device.is-mobile .swipe-wrap[data-armed] .swipe-fav.swipe-restore { background: #15803d; }
 /* settings menu: pick any theme in one tap */
 .m-theme-label { padding: 8px 14px 4px; font-size: 11px; font-weight: 700; letter-spacing: 0.06em; text-transform: uppercase; color: var(--text-muted); }
 .kebab-dropdown .m-theme-row { display: grid; grid-template-columns: repeat(5, 1fr); gap: 4px; padding: 2px 8px 8px; }
