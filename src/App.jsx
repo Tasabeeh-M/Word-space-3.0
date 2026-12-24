@@ -28,7 +28,7 @@ import {
   ChevronDown, ChevronUp, ChevronLeft, ChevronRight, Pencil, X, Check,
   FolderInput, Share2, CircleCheck, Circle, CircleDot,
   ArrowDown, ArrowUp, Sun, Moon, NotebookPen, Shirt, Settings,
-  Smartphone, Rabbit,
+  Smartphone, Rabbit, Palette,
 } from 'lucide-react'
 
 /* ============================================================
@@ -213,6 +213,18 @@ const FOLDER_PALETTE = [
   'var(--folder-5)', 'var(--folder-6)', 'var(--folder-7)', 'var(--folder-8)',
 ]
 function colorForIndex(i) { return FOLDER_PALETTE[i % FOLDER_PALETTE.length] }
+// colours a folder can be given by hand; without one it keeps the theme colour for its place in the list
+const FOLDER_COLOR_CHOICES = [
+  { value: '#ef4444', label: 'Red' }, { value: '#f97316', label: 'Orange' }, { value: '#f59e0b', label: 'Amber' },
+  { value: '#22c55e', label: 'Green' }, { value: '#14b8a6', label: 'Teal' }, { value: '#38bdf8', label: 'Sky' },
+  { value: '#3b82f6', label: 'Blue' }, { value: '#6366f1', label: 'Indigo' }, { value: '#a855f7', label: 'Purple' },
+  { value: '#ec4899', label: 'Pink' }, { value: '#a1785c', label: 'Brown' }, { value: '#94a3b8', label: 'Grey' },
+]
+const isThemeFolderColor = (color) => !color || FOLDER_PALETTE.includes(color)
+// a hand-picked colour, or the theme colour for that place in the list when none is given
+function withFolderColor(folders, id, color) {
+  return folders.map((f, i) => (f.id === id ? { ...f, color: color || colorForIndex(i) } : f))
+}
 
 const DEFAULT_FOLDERS = [
   { id: 'my-writing', name: 'My writing' },
@@ -579,6 +591,7 @@ function App() {
   const [theme, setTheme] = useState('dark')
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false)
   const [mobileSeg, setMobileSeg] = useState('entries')
+  const [colorFolderId, setColorFolderId] = useState(null) // folder whose colour picker is open
   const [foldersEditing, setFoldersEditing] = useState(false) // phone Folders page: Edit mode shows rename/delete
   const [viewPref, setViewPref] = useState('auto')
   const [narrow, setNarrow] = useState(isNarrowNow)
@@ -1443,6 +1456,15 @@ function App() {
     persistContent()
   }
 
+  // phones can't hover, so tapping commented text shows the comment
+  const openComment = async (mark) => {
+    const remove = await askConfirm('Comment', mark.getAttribute('title') || '(empty comment)', { confirmLabel: 'Remove comment', cancelLabel: 'Close', danger: true })
+    if (!remove || !mark.isConnected) return
+    mark.replaceWith(...mark.childNodes)
+    persistContent()
+    setToast('Comment removed')
+  }
+
   const insertTable = async () => {
     rememberSelection()
     const r = await askFields('Insert table', [
@@ -1593,7 +1615,7 @@ function App() {
       document.execCommand('insertText', false, text)
       persistContent()
     } catch {
-      setToast('Your browser blocked clipboard access. Press Ctrl+V (or long-press and Paste) instead.')
+      setToast(isMobile ? 'Long-press in the page and tap Paste' : 'Your browser blocked clipboard access. Press Ctrl+V instead.')
     }
   }
 
@@ -2047,6 +2069,8 @@ function App() {
     return true
   }
 
+  const setFolderColor = (id, color) => { setFolders(prev => withFolderColor(prev, id, color)); setColorFolderId(null) }
+
   const startRenameFolder = (folder) => { setEditingFolderId(folder.id); setEditingFolderName(folder.name) }
   const commitRenameFolder = () => {
     const name = editingFolderName.trim()
@@ -2227,6 +2251,7 @@ function App() {
     if (photoPickerOpen) backLayers.push(() => setPhotoPickerOpen(false))
     if (selectionMoveOpen) backLayers.push(() => setSelectionMoveOpen(false))
     if (selectionMoreOpen) backLayers.push(() => setSelectionMoreOpen(false))
+    if (colorFolderId) backLayers.push(() => setColorFolderId(null))
     if (dialog) backLayers.push(() => closeDialog(dialog.kind === 'confirm' ? false : null))
     backLayersRef.current = backLayers
   })
@@ -2362,6 +2387,7 @@ function App() {
 
   const folderName = (id) => folders.find(x => x.id === id)?.name || ''
   const oldCount = nonTrashed.filter(n => n.legacy).length
+  const colorFolder = colorFolderId ? folders.find(f => f.id === colorFolderId) : null
   const renameFolderPrompt = async (folder) => {
     const name = await askText('Rename folder', folder.name, { label: 'Folder name', confirmLabel: 'Rename' })
     if (name && name.trim()) setFolders(prev => prev.map(f => (f.id === folder.id ? { ...f, name: name.trim() } : f)))
@@ -2461,10 +2487,11 @@ function App() {
                             </div>
                           ) : (
                             <div key={folder.id} role="button" tabIndex={0} aria-current={navFilter === folder.id ? 'page' : undefined} className={navFilter === folder.id ? 'rail-nav-item folder-item active' : 'rail-nav-item folder-item'} onClick={() => goToNav(folder.id)} onKeyDown={(e) => { if (e.target === e.currentTarget && (e.key === 'Enter' || e.key === ' ')) { e.preventDefault(); goToNav(folder.id) } }}>
-                              <span className="rail-nav-icon"><FolderIcon size={15} aria-hidden="true" /></span>
+                              <span className="rail-nav-icon" style={{ color: folder.color }}><FolderIcon size={15} aria-hidden="true" /></span>
                               <span className="rail-nav-label">{folder.name}</span>
                               {folderCounts[folder.id] > 0 && <span className="rail-nav-count">{folderCounts[folder.id]}</span>}
                               <span className="folder-row-actions">
+                                <button onClick={(e) => { e.stopPropagation(); setColorFolderId(folder.id) }} title="Change folder color" aria-label="Change folder color"><Palette size={12} /></button>
                                 <button onClick={(e) => { e.stopPropagation(); startRenameFolder(folder) }} title="Rename folder" aria-label="Rename folder"><Pencil size={12} /></button>
                                 {folders.length > 1 && <button onClick={(e) => { e.stopPropagation(); deleteFolder(folder) }} title="Delete folder" aria-label="Delete folder"><Trash2 size={12} /></button>}
                               </span>
@@ -2603,13 +2630,16 @@ function App() {
                               <span className="mf-count">{folderCounts[folder.id] || 0}</span>
                               {foldersEditing ? <Pencil size={15} aria-hidden="true" /> : <ChevronRight size={16} className="mf-chevron" aria-hidden="true" />}
                             </button>
+                            {foldersEditing && (
+                              <button className="mf-color" style={{ '--chip': folder.color }} aria-label={`Change color of ${folder.name}`} onClick={() => setColorFolderId(folder.id)}><span className="mf-color-dot" aria-hidden="true" /></button>
+                            )}
                             {foldersEditing && folders.length > 1 && (
                               <button className="mf-del" aria-label={`Delete ${folder.name}`} onClick={() => deleteFolder(folder)}><Trash2 size={16} /></button>
                             )}
                           </div>
                         ))}
                       </div>
-                      {foldersEditing && <p className="mf-hint">Tap a folder to rename it, or the bin to delete it.</p>}
+                      {foldersEditing && <p className="mf-hint">Tap a folder to rename it, the dot to change its color, or the bin to delete it.</p>}
                     </div>
 
                     {selectionMode ? (
@@ -2918,7 +2948,17 @@ function App() {
                                 </div>
                               </div>
                             )}
-                            <button role="menuitem" onClick={() => { cycleTheme(); setMobileMore(false) }}><ThemeIcon theme={NEXT_THEME[theme]} size={17} /> Theme <span className="m-menu-state">{THEME_META[theme].label.replace(' mode', '')}</span></button>
+
+                            <div className="m-menu-sec" id="m-menu-theme-label">Theme</div>
+                            <div className="m-menu-theme" role="radiogroup" aria-labelledby="m-menu-theme-label">
+                              {THEMES.map(t => (
+                                <button key={t} role="radio" aria-checked={theme === t} aria-label={THEME_META[t].label} title={THEME_META[t].label}
+                                  className={theme === t ? 'm-theme-opt on' : 'm-theme-opt'} onClick={() => setTheme(t)}>
+                                  <ThemeIcon theme={t} size={18} />
+                                  <span>{THEME_META[t].label.replace(' mode', '')}</span>
+                                </button>
+                              ))}
+                            </div>
 
                             <div className="m-menu-sec">Review</div>
                             <button role="menuitemcheckbox" aria-checked={spellCheckOn} onClick={() => { setSpellCheckOn(v => !v); setToast(spellCheckOn ? 'Spell check off' : 'Spell check on'); setMobileMore(false) }}><SpellCheck size={17} /> Spell check <span className="m-menu-state">{spellCheckOn ? 'On' : 'Off'}</span></button>
@@ -3315,12 +3355,14 @@ function App() {
                               <div className="ribbon-group-label">Show</div>
                             </div>
                             <div className="ribbon-group">
-                              <div className="ribbon-group-content">
-                                <button className="ribbon-btn ribbon-tile" onClick={cycleTheme} title={`Switch to ${THEME_META[NEXT_THEME[theme]].label}`}>
-                                  <ThemeIcon theme={NEXT_THEME[theme]} size={22} />{THEME_META[NEXT_THEME[theme]].label}
-                                </button>
+                              <div className="ribbon-group-content" role="radiogroup" aria-label="Theme">
+                                {THEMES.map(t => (
+                                  <button key={t} role="radio" aria-checked={theme === t} className={theme === t ? 'ribbon-btn ribbon-tile on' : 'ribbon-btn ribbon-tile'} onClick={() => setTheme(t)} title={THEME_META[t].label}>
+                                    <ThemeIcon theme={t} size={22} />{THEME_META[t].label.replace(' mode', '')}
+                                  </button>
+                                ))}
                               </div>
-                              <div className="ribbon-group-label">Theme: {THEME_META[theme].label.replace(' mode', '')}</div>
+                              <div className="ribbon-group-label">Theme</div>
                             </div>
                           </>
                         )}
@@ -3394,7 +3436,9 @@ function App() {
                               index === activePageIndex ? 'is-current' : '',
                               `margins-${active.margins || 'normal'}`,
                               active.pageBorder && active.pageBorder !== 'none' ? `page-border-${active.pageBorder}` : '',
+                              active.accentColor ? 'has-accent' : '',
                             ].filter(Boolean).join(' ')}
+                            style={active.accentColor ? { '--page-accent': active.accentColor } : undefined}
                             data-page={`${index + 1} / ${activePages.length}`}
                             onMouseDown={(e) => {
                               setActivePageIndex(index)
@@ -3453,6 +3497,7 @@ function App() {
                               suppressContentEditableWarning
                               spellCheck={spellCheckOn}
                               onFocus={() => setActivePageIndex(index)}
+                              onClick={(e) => { const m = e.target.closest?.('.doc-comment'); if (m) openComment(m) }}
                               onKeyDown={handleEditorKeyDown}
                               onInput={(e) => {
                                 persistContent()
@@ -3707,6 +3752,10 @@ function App() {
                     </div>
                   )}
 
+                  {isMobile && readingView && (
+                    <button className="m-read-exit" onClick={() => setReadingView(false)} aria-label="Exit reading view and edit"><PenLine size={18} /> Edit</button>
+                  )}
+
                   {!readingView && !active.locked && (
                     <div className="m-format" role="toolbar" aria-label="Quick formatting">
                       <div className="m-format-history">
@@ -3733,6 +3782,28 @@ function App() {
               {/* always mounted so Import and Insert Picture work from the editor as well as the home screen */}
               <input ref={importInputRef} type="file" accept=".txt,.md,.html,.docx" hidden onChange={handleImport} />
               <input ref={imageInputRef} type="file" accept="image/*" hidden onChange={handlePicture} />
+
+              {colorFolder && (
+                <div className="sheet-scrim fc-scrim" onClick={() => setColorFolderId(null)} onKeyDown={(e) => { if (e.key === 'Escape') { e.stopPropagation(); setColorFolderId(null) } }}>
+                  <div className="sheet fc-sheet" role="dialog" aria-modal="true" aria-label={`Color for ${colorFolder.name}`} onClick={(e) => e.stopPropagation()}>
+                    <div className="sheet-grab" aria-hidden="true" />
+                    <h3 className="sheet-title">Color for “{colorFolder.name}”</h3>
+                    <div className="fc-grid" role="radiogroup" aria-label="Folder color">
+                      {FOLDER_COLOR_CHOICES.map((c, i) => (
+                        <button key={c.value} type="button" role="radio" aria-checked={colorFolder.color === c.value} aria-label={c.label} title={c.label} autoFocus={i === 0}
+                          className="fc-swatch" style={{ '--sw': c.value }} onClick={() => setFolderColor(colorFolder.id, c.value)}>
+                          {colorFolder.color === c.value && <Check size={18} strokeWidth={3} aria-hidden="true" />}
+                        </button>
+                      ))}
+                    </div>
+                    <button type="button" className="sheet-row plain" onClick={() => setFolderColor(colorFolder.id, null)}>
+                      <span className="sheet-row-icon"><RotateCcw size={18} /></span>
+                      <span className="sheet-row-name">Match the theme</span>
+                      {isThemeFolderColor(colorFolder.color) && <span className="sheet-row-tag"><Check size={14} /> Now</span>}
+                    </button>
+                  </div>
+                </div>
+              )}
 
               {dialog && (
                 <div className="dlg-backdrop" onMouseDown={(e) => { if (e.target === e.currentTarget) closeDialog(dialog.kind === 'confirm' ? false : null) }}>
@@ -7901,6 +7972,28 @@ mark.search-hit { background: rgba(250, 204, 21, 0.55); color: inherit; border-r
   border: 1.5px solid transparent; color: var(--text-muted); background: transparent;
 }
 .kebab-dropdown .m-theme-row .m-theme-opt.on { border-color: var(--purple); color: var(--text); background: var(--ring); }
+/* editor menu: the same one-tap theme picker */
+.m-word-menu .m-menu-theme { display: grid; grid-template-columns: repeat(5, 1fr); gap: 4px; padding: 2px 6px 6px; }
+.m-word-menu .m-menu-theme .m-theme-opt {
+  display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 3px;
+  min-width: 0; min-height: 52px; padding: 6px 2px; border-radius: 12px; font-size: 10.5px; font-weight: 600;
+  border: 1.5px solid transparent; color: var(--text-muted); background: transparent; text-align: center;
+}
+.m-word-menu .m-menu-theme .m-theme-opt.on { border-color: var(--purple); color: var(--text); background: var(--ring); }
+/* folder colour picker */
+.fc-grid { display: grid; grid-template-columns: repeat(6, 1fr); gap: 10px; padding: 6px 6px 12px; justify-items: center; }
+.fc-swatch {
+  width: 44px; height: 44px; padding: 0; border-radius: 50%; border: 3px solid var(--menu-bg, var(--panel));
+  background: var(--sw); color: #fff; display: flex; align-items: center; justify-content: center; cursor: pointer;
+}
+.fc-swatch[aria-checked="true"] { box-shadow: 0 0 0 2.5px var(--sw); }
+.fc-swatch:focus-visible { outline: 2px solid var(--text); outline-offset: 3px; }
+.device.is-desktop .fc-scrim { align-items: center; }
+.device.is-desktop .fc-sheet { max-width: 372px; border-radius: 20px; padding: 16px 12px 12px; }
+.device.is-desktop .fc-sheet .sheet-grab { display: none; }
+.mf-color { width: 54px; display: flex; align-items: center; justify-content: center; border: none; border-left: 1px solid var(--border); background: transparent; cursor: pointer; }
+.mf-color:active { background: var(--pressed); }
+.mf-color-dot { width: 22px; height: 22px; border-radius: 50%; background: var(--chip, var(--accent)); box-shadow: 0 0 0 2px var(--border); }
 /* entry cards: a line of the entry's text under its title, like Samsung Notes */
 .m-card-preview { display: none; }
 .device.is-mobile .m-card-preview {
@@ -7911,6 +8004,24 @@ mark.search-hit { background: rgba(250, 204, 21, 0.55); color: inherit; border-r
 .device.is-mobile .note-card:has(.m-card-preview) .m-card-sub { grid-row: 3; font-size: 12.5px; opacity: 0.8; }
 .device.is-mobile .note-card:has(.m-card-preview) .note-card-star,
 .device.is-mobile .note-card:has(.m-card-preview) .select-check { grid-row: 1 / span 3; }
+/* search results: the matching text sits under the title, not beside the star */
+.device.is-mobile .note-card .m-card-hit { grid-column: 1; grid-row: 3; min-width: 0; }
+.device.is-mobile .note-card:has(.m-card-hit) .note-card-star,
+.device.is-mobile .note-card:has(.m-card-hit) .select-check { grid-row: 1 / span 3; }
+/* Page look colour shows as a strip along the top of each page on phones */
+.device.is-mobile .app .canvas-page.has-accent { position: relative; }
+.device.is-mobile .app .canvas-page.has-accent::before { content: ''; display: block; position: absolute; left: 0; right: 0; top: 0; bottom: auto; width: auto; height: 5px; background: var(--page-accent); border-radius: inherit; border-bottom-left-radius: 0; border-bottom-right-radius: 0; pointer-events: none; z-index: 1; }
+.device.is-mobile .app .canvas-page.has-accent[class*="page-border-"] { border-color: var(--page-accent) !important; }
+/* comments are tappable */
+.device.is-mobile .doc-comment { cursor: pointer; }
+/* Reading view: a clear way back to editing */
+.m-read-exit { display: none; }
+.device.is-mobile .m-read-exit {
+  display: inline-flex; align-items: center; gap: 8px; position: fixed; z-index: 40;
+  right: 16px; bottom: calc(18px + env(safe-area-inset-bottom, 0px));
+  padding: 12px 20px; border: none; border-radius: 999px; font: inherit; font-weight: 600; font-size: 15px;
+  background: var(--accent); color: #fff; box-shadow: 0 6px 18px rgba(0,0,0,.28);
+}
 `
 
 export default App
