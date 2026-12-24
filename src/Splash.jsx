@@ -1,14 +1,14 @@
 import { useEffect, useState } from 'react'
 
 // Bunny loading screen: logo, then the bunny rises while you "breathe in",
-// and once the notes are ready it fills the screen and fades into the app.
+// and once the notes are ready it fills the screen and fades into the app. Tap to skip once they're ready.
 export default function Splash({ ready, onDone }) {
   const [step, setStep] = useState('logo') // logo -> breathe -> full -> fade -> gone
   const [risen, setRisen] = useState(false) // the rise has had time to play
 
   useEffect(() => {
-    const a = setTimeout(() => setStep('breathe'), 700)
-    const b = setTimeout(() => setRisen(true), 2300)
+    const a = setTimeout(() => setStep('breathe'), 450)
+    const b = setTimeout(() => setRisen(true), 1300)
     return () => { clearTimeout(a); clearTimeout(b) }
   }, [])
 
@@ -18,13 +18,13 @@ export default function Splash({ ready, onDone }) {
     const t = setTimeout(() => {
       if (step === 'full') setStep('fade')
       else { setStep('gone'); onDone() }
-    }, step === 'full' ? 900 : 350)
+    }, step === 'full' ? 550 : 350)
     return () => clearTimeout(t)
   }, [step, ready, risen, onDone])
 
   if (step === 'gone') return null
   return (
-    <div className={`splash ${step}`} role="status" aria-label="Opening your notes">
+    <div className={`splash ${step}`} role="status" aria-label="Opening your notes" onClick={() => { if (ready && step !== 'fade') setStep('fade') }}>
       <div className="splash-logo" aria-hidden="true">
         <svg viewBox="0 0 64 64" width="52" height="52">
           <g fill="#8fbfe3">

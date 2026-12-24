@@ -258,6 +258,17 @@ function wordCount(html) {
 function charCount(html) {
   return html.replace(/<[^>]*>/g, '').replace(/&nbsp;/g, ' ').length
 }
+// list cards: an entry without its own title is shown by its first words, like Samsung Notes
+const isDefaultName = (name) => !name || !name.trim() || /^untitled$/i.test(name.trim())
+function cardTitleOf(f) {
+  if (!isDefaultName(f.name)) return f.name
+  const text = plainText(allHtml(f))
+  if (!text) return 'Untitled'
+  return text.length > 48 ? text.slice(0, 48).replace(/\s+\S*$/, '') + '\u2026' : text
+}
+function cardPreviewOf(f) {
+  return isDefaultName(f.name) ? '' : plainText(allHtml(f)).slice(0, 120)
+}
 function snippetOf(html) {
   const text = html.replace(/<[^>]*>/g, ' ').replace(/&nbsp;/g, ' ').replace(/\s+/g, ' ').trim()
   return text.slice(0, 90)
@@ -575,6 +586,7 @@ function App() {
   const lastSwipeAt = useRef(0)
   const pressRef = useRef(null)       // press-and-hold timer for an entry
   const lastLongPress = useRef(0)
+  const newEntryRef = useRef(null) // id of an entry just made with New entry, until you leave it
 
   const [activeId, setActiveId] = useState(null)
   const [activePageIndex, setActivePageIndex] = useState(0)
@@ -688,6 +700,18 @@ function App() {
   const readFmtRef = useRef(() => {})
   const undoArmedRef = useRef(false) // the browser's undo list can still hold the previous entry's edits, so wait for a real edit
   useEffect(() => { undoArmedRef.current = false; readFmtRef.current() }, [activeId, appView])
+  // New entry: put the cursor on the first page so you can start typing straight away
+  useEffect(() => {
+    if (appView !== 'editor' || newEntryRef.current !== activeId) return undefined
+    const t = setTimeout(() => {
+      const el = pageRefs.current[0]
+      if (!el || newEntryRef.current !== activeId || document.activeElement?.closest?.('input, textarea, [contenteditable="true"]')) return
+      el.focus({ preventScroll: true })
+      const r = document.createRange(); r.selectNodeContents(el); r.collapse(true)
+      const sel = window.getSelection(); sel.removeAllRanges(); sel.addRange(r)
+    }, 350)
+    return () => clearTimeout(t)
+  }, [appView, activeId])
   useEffect(() => {
     const read = () => {
       const q = (c) => { try { return document.queryCommandState(c) } catch { return false } }
@@ -1090,21 +1114,29 @@ function App() {
   }
   useLayoutEffect(() => { paginateRef.current = paginate })
 
-  const saveDocument = async () => {
+  const saveDocument = async ({ leaving = false } = {}) => {
     const snap = stateRef.current
     const id = snap.activeId
+    let discarded = false
     const nextFiles = (snap.files || []).map(f => {
       if (f.id !== id) return normalizeFile(f)
       const pages = collectPagesFromDom(f)
+      // a new entry closed without a title or any words isn't kept, so blank "Untitled" cards don't pile up
+      if (leaving && newEntryRef.current === id && isDefaultName(f.name)
+        && !pages.some(pg => plainText(pg.content || '') || /<(img|table|hr)\b/i.test(pg.content || ''))) {
+        discarded = true
+        return null
+      }
       if (!pagesDiffer(pagesOf(f), pages)) return normalizeFile(f) // only viewed: leave the modified date alone
       return { ...f, pages, content: pages.map(p => p.content).join(''), updatedAt: Date.now() }
-    })
+    }).filter(Boolean)
+    if (leaving) newEntryRef.current = null
     setFiles(nextFiles)
     if (saveBlockedRef.current) { setToast("Saving is paused: your saved notes couldn't be read"); return }
     try {
       await storeSave(STORAGE_KEY, buildSnapshot(snap, nextFiles))
       setSaveState('saved')
-      setToast('Saved')
+      setToast(discarded ? 'Empty entry discarded' : 'Saved')
     } catch {
       setToast("Couldn't save")
     }
@@ -1649,6 +1681,7 @@ function App() {
   }
 
   const openFile = (id) => {
+    newEntryRef.current = null
     persistContent()
     setActiveId(id)
     setActivePageIndex(0)
@@ -1662,6 +1695,7 @@ function App() {
     persistContent()
     const folder = isFolderView ? navFilter : (folders[0]?.id ?? DEFAULT_FOLDER)
     const file = makeFile({ name: 'Untitled', folder })
+    newEntryRef.current = file.id
     setFiles(prev => [file, ...prev])
     setActiveId(file.id)
     setActivePageIndex(0)
@@ -2104,7 +2138,7 @@ function App() {
   }
 
   const goHome = () => {
-    saveDocument()
+    saveDocument({ leaving: true })
     if (mobileFind) closeFind() // the find bar only belongs to the editor
     setAppView('home')
     setRibbonTab('Home')
@@ -2418,7 +2452,16 @@ function App() {
                             <button aria-pressed={sortMode === 'recent'} onClick={() => { setSortMode('recent'); setGearOpen(false) }}>Sort by date modified {sortMode === 'recent' && <Check size={15} className="m-menu-check" />}</button>
                             <button aria-pressed={sortMode === 'name'} onClick={() => { setSortMode('name'); setGearOpen(false) }}>Sort by name {sortMode === 'name' && <Check size={15} className="m-menu-check" />}</button>
                             <div className="kebab-divider" />
-                            <button onClick={() => { cycleTheme(); setGearOpen(false) }}><ThemeIcon theme={NEXT_THEME[theme]} size={16} /> Switch to {THEME_META[NEXT_THEME[theme]].label.toLowerCase()}</button>
+                            <div className="m-theme-label">Theme</div>
+                            <div className="m-theme-row" role="radiogroup" aria-label="Theme">
+                              {THEMES.map(t => (
+                                <button key={t} role="radio" aria-checked={theme === t} aria-label={THEME_META[t].label} title={THEME_META[t].label}
+                                  className={theme === t ? 'm-theme-opt on' : 'm-theme-opt'} onClick={() => setTheme(t)}>
+                                  <ThemeIcon theme={t} size={18} />
+                                  <span>{THEME_META[t].label.replace(' mode', '')}</span>
+                                </button>
+                              ))}
+                            </div>
                             {isTrashView && (
                               <>
                                 <div className="kebab-divider" />
@@ -2721,10 +2764,11 @@ function App() {
                                 <span className="note-card-snippet">{searching ? highlightNodes(excerptOf(f, terms), terms) : (snippetOf(allHtml(f)) || 'A blank page, waiting...')}</span>
                               </div>
                               <button className="note-card-caption note-card-open" aria-pressed={selectionMode ? selected : undefined}>
-                                {searching ? highlightNodes(f.name || 'Untitled', terms) : (f.name || 'Untitled')}
+                                {searching ? highlightNodes(cardTitleOf(f), terms) : cardTitleOf(f)}
                                 {f.locked && <span className="caption-lock" aria-label="Locked"><LockIcon size={10} /></span>}
                                 {f.favorite && !isTrashView && <span className="caption-star" aria-label="Favorite"><Star size={10} fill="currentColor" /></span>}
                               </button>
+                              {!searching && cardPreviewOf(f) && <span className="m-card-preview">{cardPreviewOf(f)}</span>}
                               <span className="m-card-sub">{f.trashed ? 'Deleted ' : ''}{[!f.trashed && folderName(f.folder), formatDate(f.trashed ? (f.trashedAt ?? f.updatedAt) : f.updatedAt)].filter(Boolean).join(' \u00b7 ')}</span>
                               {searching && bodyHit(f, terms) && <span className="m-card-hit">{highlightNodes(excerptOf(f, terms), terms)}</span>}
                               <span className="note-card-date">{formatDate(f.trashed ? (f.trashedAt ?? f.updatedAt) : f.updatedAt)}</span>
@@ -7387,12 +7431,12 @@ button.note-card-open {
 .splash:not(.logo) .splash-logo { opacity: 0; }
 .splash-text { position: absolute; top: 14%; left: 0; right: 0; margin: 0; text-align: center; font-family: 'Caveat', 'Nunito', cursive; font-size: 44px; font-weight: 700; opacity: 0; transition: opacity 0.4s ease; z-index: 1; }
 .splash.breathe .splash-text, .splash.full .splash-text, .splash.fade .splash-text { opacity: 1; }
-.splash-bunny { position: absolute; left: 0; right: 0; top: calc(100% + 140px); height: 160%; transition: top 1.6s cubic-bezier(0.4, 0, 0.2, 1); }
+.splash-bunny { position: absolute; left: 0; right: 0; top: calc(100% + 140px); height: 160%; transition: top 1s cubic-bezier(0.4, 0, 0.2, 1); }
 .splash.breathe .splash-bunny { top: 60%; }
-.splash.full .splash-bunny, .splash.fade .splash-bunny { top: -30%; transition-duration: 0.85s; }
+.splash.full .splash-bunny, .splash.fade .splash-bunny { top: -30%; transition-duration: 0.55s; }
 .splash-dome { position: absolute; top: 0; bottom: 0; left: -30%; right: -30%; background: #8fbfe3; border-radius: 50% 50% 0 0 / 170px 170px 0 0; }
 .splash-ears { position: absolute; bottom: calc(100% - 22px); left: 50%; width: 220px; transform: translateX(-50%); }
-.splash-face { position: absolute; top: 52px; left: 50%; width: 200px; transform: translateX(-50%); transition: top 0.85s cubic-bezier(0.4, 0, 0.2, 1); }
+.splash-face { position: absolute; top: 52px; left: 50%; width: 200px; transform: translateX(-50%); transition: top 0.55s cubic-bezier(0.4, 0, 0.2, 1); }
 .splash.full .splash-face, .splash.fade .splash-face { top: 43.75%; }
 @media (prefers-reduced-motion: reduce) { .splash-bunny, .splash-face { transition: none; } }
 @media print { .splash { display: none; } }
@@ -7763,6 +7807,25 @@ mark.search-hit { background: rgba(250, 204, 21, 0.55); color: inherit; border-r
 .device.is-mobile .app.cloud.app.word-layout .canvas.word-layout .new-page-btn { background: rgba(255, 250, 244, 0.92); box-shadow: 0 6px 16px -6px rgba(20, 46, 80, 0.55); }
 .device.is-mobile .app.app .canvas.pages-view .sn-page-hud,
 .device.is-mobile .app.app .canvas.word-layout .sn-page-hud { width: 100%; }
+/* settings menu: pick any theme in one tap */
+.m-theme-label { padding: 8px 14px 4px; font-size: 11px; font-weight: 700; letter-spacing: 0.06em; text-transform: uppercase; color: var(--text-muted); }
+.kebab-dropdown .m-theme-row { display: grid; grid-template-columns: repeat(5, 1fr); gap: 4px; padding: 2px 8px 8px; }
+.kebab-dropdown .m-theme-row .m-theme-opt {
+  display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 3px;
+  width: auto; min-height: 52px; padding: 6px 2px; border-radius: 12px; font-size: 10.5px; font-weight: 600;
+  border: 1.5px solid transparent; color: var(--text-muted); background: transparent;
+}
+.kebab-dropdown .m-theme-row .m-theme-opt.on { border-color: var(--purple); color: var(--text); background: var(--ring); }
+/* entry cards: a line of the entry's text under its title, like Samsung Notes */
+.m-card-preview { display: none; }
+.device.is-mobile .m-card-preview {
+  display: block; grid-column: 1; grid-row: 2; min-width: 0; margin-top: 1px;
+  font-size: 13.5px; line-height: 1.35; color: var(--text-muted); opacity: 0.9;
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.device.is-mobile .note-card:has(.m-card-preview) .m-card-sub { grid-row: 3; font-size: 12.5px; opacity: 0.8; }
+.device.is-mobile .note-card:has(.m-card-preview) .note-card-star,
+.device.is-mobile .note-card:has(.m-card-preview) .select-check { grid-row: 1 / span 3; }
 `
 
 export default App
