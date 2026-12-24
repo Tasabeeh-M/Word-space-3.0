@@ -1,0 +1,3 @@
+/* Minimal reset. All app colours and type live in App.jsx's APP_CSS tokens. */
+html, body, #root { height: 100%; margin: 0; }
+body { -webkit-text-size-adjust: 100%; text-rendering: optimizeLegibility; }

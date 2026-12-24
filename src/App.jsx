@@ -1,0 +1,7711 @@
+
+
+import { Capacitor } from '@capacitor/core'
+import { useState, useRef, useEffect, useLayoutEffect, useCallback, Fragment } from 'react'
+import { readKey, writeKey, saveState as storeSave } from './storage.js'
+import pkg from '../package.json'
+import * as mammoth from 'mammoth'
+import { isNative, printHtml, savePdf, shareFile, shareText } from './native.js'
+import { htmlToPdf, blobToBase64 } from './pdf.js'
+import { paginateDom, restoreCaret } from './paginate.js'
+import Splash from './Splash.jsx'
+import cloudBg from './assets/cloud-bunny.jpg'
+import cloudBgSoft from './assets/cloud-bunny-soft.jpg'
+import {
+  FileText, File, Star, Trash2, Folder as FolderIcon,
+  FileDown, LayoutGrid, Search as SearchIcon, MoreVertical,
+  FilePlus, Lock as LockIcon, RotateCcw, CheckSquare,
+  Save, Undo2, Redo2, Clipboard, Scissors, Copy,
+  Bold, Italic, Underline, Strikethrough, Subscript, Superscript,
+  CaseSensitive, Eraser, Highlighter, Baseline,
+  List, ListOrdered, IndentIncrease, IndentDecrease,
+  AlignLeft, AlignCenter, AlignRight, AlignJustify,
+  Minus, Plus, Image as ImageIcon, Calendar, Upload, Download, Printer,
+  ArrowLeft, ArrowLeftRight, MousePointer2, FilePlus2,
+  ZoomIn, ZoomOut, BookOpen, PenLine, Hash, PanelLeftClose, PanelLeft,
+  Square, Type, RectangleVertical, RectangleHorizontal, SpellCheck, MessageSquarePlus,
+  Table, Link2, ListTree, StickyNote, Users, Send, Keyboard, Info,
+  ChevronDown, ChevronUp, ChevronLeft, ChevronRight, Pencil, X, Check,
+  FolderInput, Share2, CircleCheck, Circle, CircleDot,
+  ArrowDown, ArrowUp, Sun, Moon, NotebookPen, Shirt, Settings,
+  Smartphone, Rabbit,
+} from 'lucide-react'
+
+/* ============================================================
+   Writing Space — a small local diary / notes app.
+
+   Persistence: uses the artifact's window.storage API (personal,
+   not shared) instead of localStorage, which isn't available in
+   this environment.
+
+   Word export: builds a real .docx with the "docx" package (docx-export.js).
+   Word import uses "mammoth", which converts real Word files to HTML.
+   ============================================================ */
+
+const STORAGE_KEY = 'word-space-app-state'
+
+// Layout switcher: 'auto' follows the window width, the other two are forced by the person.
+const NARROW_QUERY = '(max-width: 720px)'
+const isNarrowNow = () => typeof window !== 'undefined' && !!window.matchMedia && window.matchMedia(NARROW_QUERY).matches
+
+// crypto.randomUUID only exists in secure contexts (not on file:// or some webviews)
+const uid = () => (typeof crypto !== 'undefined' && crypto.randomUUID)
+  ? crypto.randomUUID()
+  : `id-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`
+
+// Bump DATA_VERSION only when the saved format changes in a way old data needs converting for
+// (add the conversion to the load step). Old notes are always read, never discarded.
+const DATA_VERSION = 2
+const APP_VERSION = pkg.version
+const BACKUP_KEY = `${'word-space-app-state'}:backup`
+const PRE_UPDATE_KEY = `${'word-space-app-state'}:pre-update`
+const CORRUPT_KEY = `${'word-space-app-state'}:unreadable`
+
+const rangeOf = (m) => { const r = document.createRange(); r.setStart(m.node, m.start); r.setEnd(m.node, m.end); return r }
+const clearFindHighlights = () => {
+  try { window.CSS?.highlights?.delete('ws-find'); window.CSS?.highlights?.delete('ws-find-current') } catch { /* unsupported */ }
+}
+const nowMs = () => Date.now() // event-time clock; keeps the purity lint from mistaking handlers for render code
+const escapeRegExp = (t) => t.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+
+// every place the search text appears in the given page elements
+const collectMatches = (roots, findText, findCase) => {
+  if (!findText) return []
+  const re = new RegExp(escapeRegExp(findText), findCase ? 'g' : 'gi')
+  const out = []
+  roots.forEach((root) => {
+    if (!root) return
+    const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT)
+    let node
+    while ((node = walker.nextNode())) {
+      re.lastIndex = 0
+      let m
+      while ((m = re.exec(node.nodeValue))) {
+        out.push({ node, start: m.index, end: m.index + m[0].length })
+        if (m[0].length === 0) re.lastIndex++
+      }
+    }
+  })
+  return out
+}
+
+// Clipboard HTML from another site: keep the formatting, drop anything that could run code
+const sanitizeHtml = (html) => {
+  const doc = new DOMParser().parseFromString(html, 'text/html')
+  doc.querySelectorAll('script,style,iframe,frame,object,embed,link,meta,base,form,input,button,textarea,select').forEach(n => n.remove())
+  doc.body.querySelectorAll('*').forEach(el => {
+    for (const attr of [...el.attributes]) {
+      const name = attr.name.toLowerCase()
+      // browsers ignore whitespace/control characters inside a scheme ("java\nscript:"), so strip them before checking
+      const val = Array.from(attr.value).filter(ch => ch.charCodeAt(0) > 32).join('').toLowerCase()
+      const isUrlAttr = name === 'href' || name === 'src' || name === 'xlink:href' || name === 'formaction'
+      const unsafeUrl = isUrlAttr && (val.startsWith('javascript:') || val.startsWith('vbscript:') || (name !== 'src' && val.startsWith('data:text/html')))
+      if (name.startsWith('on') || name === 'srcdoc' || unsafeUrl) el.removeAttribute(attr.name)
+    }
+  })
+  return doc.body.innerHTML
+}
+
+// Shrink big photos so notes stay small and fast to save
+const downscaleImage = (file, maxSide = 1400) => new Promise((resolve, reject) => {
+  const url = URL.createObjectURL(file)
+  const img = new Image()
+  img.onload = () => {
+    URL.revokeObjectURL(url)
+    const ratio = Math.min(1, maxSide / Math.max(img.naturalWidth, img.naturalHeight))
+    const w = Math.max(1, Math.round(img.naturalWidth * ratio))
+    const h = Math.max(1, Math.round(img.naturalHeight * ratio))
+    const canvas = document.createElement('canvas')
+    canvas.width = w; canvas.height = h
+    const ctx = canvas.getContext('2d')
+    const keepAlpha = file.type === 'image/png' || file.type === 'image/gif' || file.type === 'image/webp'
+    if (!keepAlpha) { ctx.fillStyle = '#fff'; ctx.fillRect(0, 0, w, h) }
+    ctx.drawImage(img, 0, 0, w, h)
+    resolve(keepAlpha ? canvas.toDataURL('image/png') : canvas.toDataURL('image/jpeg', 0.85))
+  }
+  img.onerror = () => { URL.revokeObjectURL(url); reject(new Error('bad image')) }
+  img.src = url
+})
+
+const parseSaved = (raw) => {
+  const parsed = JSON.parse(raw)
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) throw new Error('unexpected data')
+  return parsed
+}
+const buildSnapshot = (snap, files = snap.files) => JSON.stringify({
+  dataVersion: DATA_VERSION,
+  appVersion: APP_VERSION,
+  files,
+  folders: snap.folders,
+  theme: snap.theme,
+  sidebarCollapsed: snap.sidebarCollapsed,
+  foldersExpanded: snap.foldersExpanded,
+  viewPref: snap.viewPref,
+})
+
+function makePage(content = '') {
+  return { id: uid(), content }
+}
+
+function pagesOf(file) {
+  if (!file) return [makePage()]
+  if (Array.isArray(file.pages) && file.pages.length) return file.pages
+  return [makePage(file.content || '')]
+}
+
+function allHtml(file) {
+  return pagesOf(file).map(p => p.content || '').join('')
+}
+
+function normalizeFile(file) {
+  const pages = pagesOf(file)
+  return {
+    ...file,
+    pages,
+    content: pages.map(p => p.content || '').join(''),
+    locked: !!file.locked,
+    photo: file.photo || 'girl',
+    accentColor: file.accentColor || null,
+    pageBorder: file.pageBorder || 'none',
+    watermark: file.watermark || '',
+    margins: file.margins || 'normal',
+    orientation: file.orientation || 'portrait',
+    columns: file.columns || 1,
+    lineSpacing: file.lineSpacing || 1.8,
+  }
+}
+
+// Opening or viewing a note must not change its "modified" date. Browsers re-serialise HTML a little
+// differently from what we stored, so compare the parsed form before deciding that something was edited.
+const normHtml = (html) => { const d = document.createElement('div'); d.innerHTML = html || ''; return d.innerHTML }
+const pagesDiffer = (before, after) => {
+  if (before.length !== after.length) return true
+  return after.some((p, i) => {
+    const old = before[i]?.content ?? ''
+    return p.content !== old && normHtml(p.content) !== normHtml(old)
+  })
+}
+
+const THEMES = ['light', 'dark', 'diary', 'plaid', 'cloud']
+const THEME_META = {
+  light: { Icon: Sun, label: 'Light mode' },
+  dark: { Icon: Moon, label: 'Dark mode' },
+  diary: { Icon: NotebookPen, label: 'Diary mode' },
+  plaid: { Icon: Shirt, label: 'Plaid mode' },
+  cloud: { Icon: Rabbit, label: 'Bunny mode' },
+}
+
+function ThemeIcon({ theme, size = 16 }) {
+  const Icon = THEME_META[theme].Icon
+  return <Icon size={size} aria-hidden="true" />
+}
+const NEXT_THEME = { light: 'dark', dark: 'diary', diary: 'plaid', plaid: 'cloud', cloud: 'light' }
+const THEME_BG = { light: '#ffffff', dark: '#0a1020', diary: '#55423f', plaid: '#1b120a', cloud: '#5695c1' }
+
+const PHOTO_OPTIONS = [
+  { id: 'girl', label: 'Sketch girl', src: 'data:image/jpeg;base64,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' },
+  { id: 'bunny_mauve', label: 'Bunny charm (mauve)', src: 'data:image/jpeg;base64,/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAAYEBQYFBAYGBQYHBwYIChAKCgkJChQODwwQFxQYGBcUFhYaHSUfGhsjHBYWICwgIyYnKSopGR8tMC0oMCUoKSj/2wBDAQcHBwoIChMKChMoGhYaKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCj/wAARCAEsASwDASIAAhEBAxEB/8QAHwAAAQUBAQEBAQEAAAAAAAAAAAECAwQFBgcICQoL/8QAtRAAAgEDAwIEAwUFBAQAAAF9AQIDAAQRBRIhMUEGE1FhByJxFDKBkaEII0KxwRVS0fAkM2JyggkKFhcYGRolJicoKSo0NTY3ODk6Q0RFRkdISUpTVFVWV1hZWmNkZWZnaGlqc3R1dnd4eXqDhIWGh4iJipKTlJWWl5iZmqKjpKWmp6ipqrKztLW2t7i5usLDxMXGx8jJytLT1NXW19jZ2uHi4+Tl5ufo6erx8vP09fb3+Pn6/8QAHwEAAwEBAQEBAQEBAQAAAAAAAAECAwQFBgcICQoL/8QAtREAAgECBAQDBAcFBAQAAQJ3AAECAxEEBSExBhJBUQdhcRMiMoEIFEKRobHBCSMzUvAVYnLRChYkNOEl8RcYGRomJygpKjU2Nzg5OkNERUZHSElKU1RVVldYWVpjZGVmZ2hpanN0dXZ3eHl6goOEhYaHiImKkpOUlZaXmJmaoqOkpaanqKmqsrO0tba3uLm6wsPExcbHyMnK0tPU1dbX2Nna4uPk5ebn6Onq8vP09fb3+Pn6/9oADAMBAAIRAxEAPwDRooorkPYCiiigAooooAKKKKACiiigAooooAKKKKACiiigAooooAKKKKACiiigAooooAKKKKACiiigAooooAKKKKACiiigAooooAKKKKACiiigAooooAKKKKACiiigAooooAKKKKACiiigApcH0NcrrevXM1/wD2XoS77nOHlHIX1A7cdyagXwhdTjzL3VpjOeTtywH4k0rjt3OworiXn1jwvKhupDfacTt3ZJK/ieVP6GuxtLmK8to7i3cPFINymi4NEtFFFMQUUUUAFFFFABRRRQAUUUUAFFFFABRRRQAUUUUAFFFFABRRRQAUUUUAFFFFABRRRQAUUUUAFFFFABVDXrP7fo91bgZdkyn+8OR/Kr9FAHPeBb37Voawsf3ls3lkH06j/D8K6GuNt/+JF40khPy2l/yvoCTx+TZH412VJDYVyOvfN450YegX/0Jq66uR1L5/iFpy/3I1P6MaGNHXUUUUyQooooAKKKKACiiigAooooAKKKKACiiigAooooAKKKKACiiigAooooAKKKKACiiigAooooAKKKKACiiigAooooA53xxp5u9J+0RA+fanzAR129/6H8K0fD+oDU9JguCR5hG2QejDr/j+NaLAMpVgCpGCD3Fcb4bJ0bxJeaRIT5Mp3w5+mR+a8fhS6lbo7KuR/1vxH/65w/+yf8A1666uR0b99481WXtGrL/AOgj+lDEjrqKKKYgooooAKKKKACiiigAooooAKKKKACiiigAooooAKKKKACiiigAooooAKKKKACiiigAooooAKKKKACiiigAooooA65Hx3C9vJYarAMSQSBWI/Nf6j8a66uY8b6jCli2mrG011OAQq/wAHO4/l0pMcdzpLaZLiGKaM/JIocfQ81yfgn9/q2tXX96TAP1Zj/hWfog1yfRftFlqKRWtsGURsOgUZ9Kd4D1SG2me0nUq104ZJT0LAY20rjtozvaKKKokKKKKACiiigAooooAKKKKACiiigAooooAKKKKACiiigAooooAKKKKACiiigAooooAKKKKACiiigAopwVj0BpfLb0oE5JdRlFKQQeaSgYoBJwKrQaPaw3dzeMvm3c24GR+doIxtUdhirsI4Jp0zFIZGAJIUkAdzikYVJu/Kjzzw7cGDwTrozja20fVlC1q6JoNvqXg+zSXMc+XlimXqjFuD7jgcVh2VnenwXeJFbTNJPdISgQ7tqjrj616Bo0P2bSrS3Iw0USow98c/rSNKt4ptdxyh1RRLgyYG4joT3pamlXK57ioaocJcyuFFFFBQUUUUAFFFFABRRRQAUUUUAFFFFABRRRQAUUUUAFFFFABRRRQAUUUUAFFFFABRRRQAVLEvG4/hUVWE+4v0oM6rstB1FFFI5RGAYYNQOpU4NWKRgGGDQaQny+gyH7v40sgyhxRGMLg+tPoCTtK5WqSEdTUm0egpaCp1eZWQVWYYJFWahmHz/WgKL1sR0UUUzoCiiigAooooAKKKKACiiigAooooAKKKKACiiigAooooAKKKKACiiigAooooAKKKKACrEZygqvU0J4IoM6qvEkooqtfzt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' },
+  { id: 'bunny_pink', label: 'Bunny charm (pink)', src: 'data:image/jpeg;base64,/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAAYEBQYFBAYGBQYHBwYIChAKCgkJChQODwwQFxQYGBcUFhYaHSUfGhsjHBYWICwgIyYnKSopGR8tMC0oMCUoKSj/2wBDAQcHBwoIChMKChMoGhYaKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCj/wAARCAEsASwDASIAAhEBAxEB/8QAHwAAAQUBAQEBAQEAAAAAAAAAAAECAwQFBgcICQoL/8QAtRAAAgEDAwIEAwUFBAQAAAF9AQIDAAQRBRIhMUEGE1FhByJxFDKBkaEII0KxwRVS0fAkM2JyggkKFhcYGRolJicoKSo0NTY3ODk6Q0RFRkdISUpTVFVWV1hZWmNkZWZnaGlqc3R1dnd4eXqDhIWGh4iJipKTlJWWl5iZmqKjpKWmp6ipqrKztLW2t7i5usLDxMXGx8jJytLT1NXW19jZ2uHi4+Tl5ufo6erx8vP09fb3+Pn6/8QAHwEAAwEBAQEBAQEBAQAAAAAAAAECAwQFBgcICQoL/8QAtREAAgECBAQDBAcFBAQAAQJ3AAECAxEEBSExBhJBUQdhcRMiMoEIFEKRobHBCSMzUvAVYnLRChYkNOEl8RcYGRomJygpKjU2Nzg5OkNERUZHSElKU1RVVldYWVpjZGVmZ2hpanN0dXZ3eHl6goOEhYaHiImKkpOUlZaXmJmaoqOkpaanqKmqsrO0tba3uLm6wsPExcbHyMnK0tPU1dbX2Nna4uPk5ebn6Onq8vP09fb3+Pn6/9oADAMBAAIRAxEAPwD32iiiuc9EKKKKACiiigAooooAKKKKACiiigAooooAKKKKACiiigAooooAKKKKACiiigAooooAKKKKACiiigAooooAKKKKACiiigAooooAKKKKACiiigAooooAKKKKACiiigAooooAKKKKACiiigApcH0NcrrevXM1/wD2XoS77nOHlHIX1A7cdyagXwhdTjzL3VpjOeTtywH4k0rjt3OworiXn1jwvKhupDfacTt3ZJK/ieVP6GuxtLmK8to7i3cPFINymi4NEtFFFMQUUUUAFFFFABRRRQAUUUUAFFFFABRRRQAUUUUAFFFFABRRRQAUUUUAFFFFABRRRQAUUUUAFFFFABRRRQAVk+KdROmaNNNGcTP+7jPoT3/AZNa1ch48zPd6RZ/wySEkfUhf6mkxrc0fB2ljT9LSaRf9JuAHcnqB2X+v1Nb1GAOBwBwKKYN3I7mCO5t5IJ1DxSKVYHuK5XwZJJY6lqGjzMT5TF48+xwfzBBrrq5G5/0f4i27LwJ4gD+Kkf0FJjXY66iiimSFFFFABRRRQAUUUUAFFFFABRRRQAUUUUAFFFFABRRRQAUUUUAFFFFABRRRQAUUUUAFFFFABRRRQAUUUUAFch4w+TxDoch+7vA/8fH+NdfXKfEKJhY2d2n3oJsfmMj9VpMqO51h6mkqO3mW4t4pk5WRA4/EZqSmSFcjrvy+OtHb1Cj9Wrrq5HxD/wAjron/AAH/ANCNJlROuooopkhRRRQAUUUUAFFFFABRRRQAUUUUAFFFFABRRRQAUUUUAFFFFABRRRQAUUUUAFFFFABRRRQAUUUUAFFFFABVDXrP7fo91bgZdkyn+8OR/Kr9FAHPeBb37Voawsf3ls3lkH06j/D8K6GuNt/+JF40khPy2l/yvoCTx+TZH412VJDYVyOvfN450YegX/0Jq66uR1L5/iFpy/3I1P6MaGNHXUUUUyQooooAKKKKACiiigAooooAKKKKACiiigAooooAKKKKACiiigAooooAKKKKACiiigAooooAKKKKACiiigAooooA53xxp5u9J+0RA+fanzAR129/6H8K0fD+oDU9JguCR5hG2QejDr/j+NaLAMpVgCpGCD3Fcb4bJ0bxJeaRIT5Mp3w5+mR+a8fhS6lbo7KuR/1vxH/65w/+yf8A1666uR0b99481WXtGrL/AOgj+lDEjrqKKKYgooooAKKKKACiiigAooooAKKKKACiiigAooooAKKKKACiiigAooooAKKKKACiiigAooooAKKKKACiiigAooooA65Hx3C9vJYarAMSQSBWI/Nf6j8a66uY8b6jCli2mrG011OAQq/wAHO4/l0pMcdzpLaZLiGKaM/JIocfQ81yfgn9/q2tXX96TAP1Zj/hWfog1yfRftFlqKRWtsGURsOgUZ9Kd4D1SG2me0nUq104ZJT0LAY20rjtozvaKKKokKKKKACiiigAooooAKKKKACiiigAooooAKKKKACiiigAooooAKKKKACiiigAooooAKKKKACiiigAopwVj0BpfLb0oE5JdRlFKQQeaSgYoBJwKrQaPaw3dzeMvm3c24GR+doIxtUdhirsI4Jp0zFIZGAJIUkAdzikYVJu/Kjzzw7cGDwTrozja20fVlC1q6JoNvqXg+zSXMc+XlimXqjFuD7jgcVh2VnenwXeJFbTNJPdISgQ7tqjrj616Bo0P2bSrS3Iw0USow98c/rSNKt4ptdxyh1RRLgyYG4joT3pamlXK57ioaocJcyuFFFFBQUUUUAFFFFABRRRQAUUUUAFFFFABRRRQAUUUUAFFFFABRRRQAUUUUAFFFFABRRRQAVLEvG4/hUVWE+4v0oM6rstB1FFFI5RGAYYNQOpU4NWKRgGGDQaQny+gyH7v40sgyhxRGMLg+tPoCTtK5WqSEdTUm0egpaCp1eZWQVWYYJFWahmHz/WgKL1sR0UUUzoCiiigAooooAKKKKACiiigAooooAKKKKACiiigAooooAKKKKACiiigAooooAKKKKACrEZygqvU0J4IoM6qvEkooqtfztBblowDKzKiA9NxOBmkcyVyzRVE2dwg3RX0xm7+Zgo3/Aew+lS2lyZi8cqeXcR/fTOfoQe4NIduxZooqK6kMNtNKOqIzD8BTERTX9vFK0ZZ2dfvCNC2364HFTQTRzxiSF1dD0IqLTohBZQqOpUMx/vMeSTUUqi21KGRBtS5JjkA6FsZU/XgikOy2ReqKbtUtRzdBTKp/EiGiiimdQUUUUAFFFFABRRRQAUUUUAFFFFABRRRQAUUUUAFFFFABRRRQAUUUUAFFFFABRRRQAU6M4YU2igGrqxaqnqysbF3QZeIrKB67Tn+WatRnco9ad16jI9KRx/CxqMrorocqwyD7GqmoxsoW6hGZoOcD+NP4l/r9RSaYTEstox+a3bC+6HlT/T8KvUtw2Y2J1ljSSM7kYBlPqDTZ4/Nglj/voV/MVVsP8AR557P+FT5kX+4x6fgc1eoE9GVtMk83TrZz1MYB+o4P8AKo9X+Wy80dYZEk/Jhn9M0ab+7a6tv+eUpZf91vmH9al1BPNsLlP70bD9KOhW0iwetRzdBSWj+bawSf3o1b9KWboKY6fxENFFFM6gooooAKKKKACiiigAooooAKKKKACiiigAooooAKKKKACiiigAooooAKKKKACiiigAooooAfG2G56Gp6q1PG25fcUjCrH7RU1AGCSO9QEiMbZQO8Z7/gefzq6CGAKkEHkEd6Dz1rOR201/JZJJLVuYdilip/uY/kaRluiTUf3L292P+WTbX/3G4P5HBq9WfJHdX0bJKBbW7DDLw0jD09F/U1fUBVCjOAMc0A9ild7re9juUjkkR1MUgjXcfVTj8x+ND3U8qssFjNlgRumIQD+Zq9RQFyG0iMFpDCTuMaBSR3wKkZQw5p1FMV3e5GYh2JphjYdOanooLVWSKtFWGUN16+tQMCpwaZvCakJRRRQWFFFFABRRRQAUUUUAFFFFABRRRQAUUUUAFFFFABRRRQAUUUUAFFFFABRRRQAU5SVORTamiTHzH8KCZtJaklFFFI5AooooEFFFFABRRRQAUUUUAFMkXK+4p9FA07O5VopzDDEU2mdqdwooooAKKKKACiiigAooooAKKKKACiiigAooooAKKKKACiiigAooooAKKKKAHIu5varFRwjC59akpHNVldhRRRQZBRRRQAUUUUAFFFFABRRRQAUUUUAQzff/AAqOpJvvfhUdM7IfCgooooKCiiigAooooAKKKKACiiigAooooAKKKKACiiigAooooAKKKKACiiigCyvCj6UtIv3R9KWkcT3CiiigQUUUUAFFFFABRRRQAUVheI7m/gkhFn5ixkElkXJJz0Na9m0r2kLXC7ZSgLj0NK5TjZXJqKKa52rmmJK+hDIcuabRRTOxKysFFFFAwooooAKKKKACiiigAooooAKKKKACiiigAooooAKKKKACiiigAooooAniOUHtT6gibDYPQ1PSOWpG0gooooMwoorlIYr8eIg7LL/rTlsHbs+vTGKTdi4x5rnV0UVUlu3ikZXtLgqD8rxgOGH8xTJSuOgvYZ53hjLblz1XAbBwcHvg0GZxqQhyDG0JcDHIIbH65/SqENpctePdQ4tlOdsUw3dcbjgHjOBxV+1tjE7yyyGWdwAWxgADoAOwpFNJFmiimswXr19KZKTewpIAyagdtx9qGYseabTOmFPl1YUUUUGgUUUUAFFFFABRRRQAUUUUAFFFFABRRRQAUUUUAFFFFABRRRQAUUUUAFFFFABUqSY4b86iooFKKkrMsggjilqsCR0OKeJT3ANIwdF9CaiovN9qPNHpQT7OXYloqLzfakMre1AKlImprMF6moS7HqTTaLFqj3JGkJ+7xUdFFM2UVHYKKKKBhRRRQAUUUUAFFFFABRRRQAUUUUAFFFFABRRRQAUUUUAFFFFABRRRQAUUUUAFFFFABRRRQAUUUUAFFFFABRRRQAUUUUAFFFFABRRRQAUUUUAFFFFABRRRQAUUUUAFFFFABRRRQAUUUUAFFFFABRRRQAUUUUAFFFFABRRRQAUUUUAFFFFABRRRQAUUUUAFFFFABRRRQAUUUUAf/9k=' },
+]
+
+const FOLDER_PALETTE = [
+  'var(--folder-1)', 'var(--folder-2)', 'var(--folder-3)', 'var(--folder-4)',
+  'var(--folder-5)', 'var(--folder-6)', 'var(--folder-7)', 'var(--folder-8)',
+]
+function colorForIndex(i) { return FOLDER_PALETTE[i % FOLDER_PALETTE.length] }
+
+const DEFAULT_FOLDERS = [
+  { id: 'my-writing', name: 'My writing' },
+  { id: 'important-info', name: 'Important info' },
+  { id: 'uni', name: 'Uni' },
+  { id: 'chaotic-ordered', name: 'Chaotic ordered' },
+  { id: 'travel-with-rayan', name: 'Travel with rayan' },
+  { id: 'daily', name: 'Daily' },
+  { id: 'home-management', name: 'Home management' },
+  { id: 'action-memo', name: 'Action memo' },
+].map((f, i) => ({ ...f, color: colorForIndex(i) }))
+
+const DEFAULT_FOLDER = DEFAULT_FOLDERS[0].id
+
+function makeFile({ name = 'Untitled', folder = DEFAULT_FOLDER, legacy = false } = {}) {
+  return {
+    id: uid(),
+    name,
+    content: '',
+    pages: [makePage()],
+    updatedAt: Date.now(),
+    favorite: false,
+    folder,
+    trashed: false,
+    trashedAt: null,
+    legacy,
+    locked: false,
+    photo: PHOTO_OPTIONS[0].id,
+    accentColor: null,
+    pageBorder: 'none',
+    watermark: '',
+    margins: 'normal',
+    orientation: 'portrait',
+    columns: 1,
+    lineSpacing: 1.8,
+  }
+}
+
+function wordCount(html) {
+  const text = html.replace(/<[^>]*>/g, ' ').replace(/&nbsp;/g, ' ').trim()
+  return text ? text.split(/\s+/).length : 0
+}
+function charCount(html) {
+  return html.replace(/<[^>]*>/g, '').replace(/&nbsp;/g, ' ').length
+}
+function snippetOf(html) {
+  const text = html.replace(/<[^>]*>/g, ' ').replace(/&nbsp;/g, ' ').replace(/\s+/g, ' ').trim()
+  return text.slice(0, 90)
+}
+
+// ---- word search: looks through the whole entry (every page), ignores case and accents,
+// and every word you type has to appear somewhere (in any order) ----
+const foldText = (str) => str.normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase()
+function plainText(html) {
+  return html
+    .replace(/<(script|style)[\s\S]*?<\/\1>/gi, ' ')
+    .replace(/<\/?(p|div|br|li|ul|ol|h[1-6]|tr|td|th|table|blockquote|pre|hr)\b[^>]*>/gi, ' ')
+    .replace(/<[^>]*>/g, '')
+    .replace(/&nbsp;/g, ' ').replace(/&lt;/g, '<').replace(/&gt;/g, '>')
+    .replace(/&quot;/g, '"').replace(/&#39;|&apos;/g, "'").replace(/&amp;/g, '&')
+    .replace(/\s+/g, ' ').trim()
+}
+const searchCache = new WeakMap() // file object -> its text, so typing doesn't re-read every entry
+function searchIndex(f) {
+  let e = searchCache.get(f)
+  if (!e) {
+    const body = plainText(allHtml(f))
+    e = { body, foldedBody: foldText(body), foldedName: foldText(f.name || '') }
+    searchCache.set(f, e)
+  }
+  return e
+}
+const searchTerms = (q) => foldText(q).split(/\s+/).filter(Boolean)
+function fileMatches(f, terms) {
+  const e = searchIndex(f)
+  return terms.every(t => e.foldedName.includes(t) || e.foldedBody.includes(t))
+}
+// the bit of the entry around the first hit, so you can see why it matched
+function excerptOf(f, terms) {
+  const e = searchIndex(f)
+  if (!terms.length || e.foldedBody.length !== e.body.length) return e.body.slice(0, 90)
+  let at = -1
+  for (const t of terms) {
+    const i = e.foldedBody.indexOf(t)
+    if (i !== -1 && (at === -1 || i < at)) at = i
+  }
+  if (at === -1 || at < 40) return e.body.slice(0, 90)
+  let start = Math.max(0, at - 30)
+  const sp = e.body.indexOf(' ', start)
+  if (sp !== -1 && sp < at) start = sp + 1
+  return '\u2026' + e.body.slice(start, start + 110)
+}
+const bodyHit = (f, terms) => terms.some(t => searchIndex(f).foldedBody.includes(t))
+function highlightNodes(text, terms) {
+  if (!terms.length) return text
+  const folded = foldText(text)
+  if (folded.length !== text.length) return text
+  const marks = new Array(text.length).fill(false)
+  for (const t of terms) {
+    let i = folded.indexOf(t)
+    while (i !== -1) {
+      for (let k = i; k < i + t.length; k++) marks[k] = true
+      i = folded.indexOf(t, i + t.length)
+    }
+  }
+  const out = []
+  let i = 0
+  let key = 0
+  while (i < text.length) {
+    let j = i
+    while (j < text.length && marks[j] === marks[i]) j++
+    const seg = text.slice(i, j)
+    out.push(marks[i] ? <mark key={key++} className="search-hit">{seg}</mark> : seg)
+    i = j
+  }
+  return out
+}
+
+const NOTE_COLORS = ['#646cff', '#41d1ff', '#a78bfa', '#34d399', '#fb923c']
+function colorForId(id) {
+  let sum = 0
+  for (let i = 0; i < id.length; i++) sum += id.charCodeAt(i)
+  return NOTE_COLORS[sum % NOTE_COLORS.length]
+}
+
+const startOfDay = (d) => new Date(d.getFullYear(), d.getMonth(), d.getDate())
+function dayDiff(ts) {
+  return Math.round((startOfDay(new Date()) - startOfDay(new Date(ts))) / 86400000)
+}
+
+// Label shown on each entry: Today, Yesterday, a weekday for the past week, otherwise the date.
+function formatDate(ts) {
+  const d = new Date(ts)
+  const diff = dayDiff(ts)
+  if (diff <= 0) return 'Today'
+  if (diff === 1) return 'Yesterday'
+  if (diff < 7) return d.toLocaleDateString(undefined, { weekday: 'long' })
+  const sameYear = d.getFullYear() === new Date().getFullYear()
+  return d.toLocaleDateString(undefined, { month: 'short', day: 'numeric', year: sameYear ? undefined : 'numeric' })
+}
+
+// Section header the entry sits under when sorted by date: Today, Yesterday, Previous 7 days, This month, Last month, then months/years.
+function dateGroupLabel(ts) {
+  const d = new Date(ts)
+  const now = new Date()
+  const diff = dayDiff(ts)
+  if (diff <= 0) return 'Today'
+  if (diff === 1) return 'Yesterday'
+  if (diff < 7) return 'Previous 7 days'
+  const monthsAgo = (now.getFullYear() - d.getFullYear()) * 12 + (now.getMonth() - d.getMonth())
+  if (monthsAgo <= 0) return 'Earlier this month'
+  if (monthsAgo === 1) return 'Last month'
+  if (d.getFullYear() === now.getFullYear()) return d.toLocaleDateString(undefined, { month: 'long' })
+  return d.toLocaleDateString(undefined, { month: 'long', year: 'numeric' })
+}
+
+const FONTS = ['Georgia, serif', 'Calibri, sans-serif', 'Arial, sans-serif', '"Times New Roman", serif', '"Courier New", monospace']
+const SIZES = [
+  { label: '10', value: '2' },
+  { label: '12', value: '3' },
+  { label: '14', value: '4' },
+  { label: '18', value: '5' },
+  { label: '24', value: '6' },
+  { label: '32', value: '7' },
+]
+
+// Five working tabs (plus File). Draw, Design, References, Mailings and Help were folded into these.
+const RIBBON_TABS = ['Home', 'Insert', 'Layout', 'Review', 'View']
+const TEXT_COLORS = ['#111827', '#6b7280', '#dc2626', '#ea580c', '#ca8a04', '#16a34a', '#0d9488', '#2563eb', '#7c3aed', '#db2777']
+const HIGHLIGHTS = ['#fff176', '#ffcc80', '#ff8a80', '#f48fb1', '#ce93d8', '#90caf9', '#80deea', '#a5d6a7']
+const ACCENT_COLORS = ['#646cff', '#41d1ff', '#f97316', '#22c55e', '#ec4899', '#eab308', '#64748b']
+const QUICK_SYMBOLS = ['©', '®', '™', '§', '¶', '†', '‡', '•', '…', '–', '—']
+const MARGIN_OPTIONS = [
+  { id: 'normal', label: 'Normal' },
+  { id: 'narrow', label: 'Narrow' },
+  { id: 'wide', label: 'Wide' },
+]
+const STYLE_PRESETS = [
+  { id: 'normal', label: 'Normal', preview: 'AaBbCc', block: 'p' },
+  { id: 'h1', label: 'Heading 1', preview: 'AaBb', block: 'h1' },
+  { id: 'h2', label: 'Heading 2', preview: 'AaBbC', block: 'h2' },
+  { id: 'h3', label: 'Heading 3', preview: 'AaBbCc', block: 'h3' },
+]
+
+// phone formatting sheet: four tasks instead of the six desktop ribbon tabs
+const M_SHEET_TABS = [
+  { id: 'Text', label: 'Text', Icon: Type },
+  { id: 'Paragraph', label: 'Paragraph', Icon: AlignLeft },
+  { id: 'Insert', label: 'Insert', Icon: Plus },
+  { id: 'Page', label: 'Page', Icon: FileText },
+]
+
+const NAV = { ALL: 'all', OLD: 'old', FAVORITES: 'favorites', TRASH: 'trash' }
+
+function navLabel(navFilter, folders) {
+  if (navFilter === NAV.ALL) return 'All entries'
+  if (navFilter === NAV.OLD) return 'Old entries'
+  if (navFilter === NAV.FAVORITES) return 'Favorites'
+  if (navFilter === NAV.TRASH) return 'Trash'
+  const folder = folders.find(f => f.id === navFilter)
+  return folder ? folder.name : 'All entries'
+}
+
+function initialsOf(name) {
+  return name.trim().slice(0, 2).toUpperCase() || 'GU'
+}
+
+function escapeHtml(str) {
+  return String(str).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
+}
+
+// ---- Simple Word (.doc) export: only the fallback if building a real .docx fails (see docx-export.js) ----
+function downloadAsWord(filename, title, bodyHtml) {
+  const doc = `<!doctype html>
+<html xmlns:o="urn:schemas-microsoft-com:office:office" xmlns:w="urn:schemas-microsoft-com:office:word" xmlns="http://www.w3.org/TR/REC-html40">
+<head>
+<meta charset="utf-8">
+<title>${escapeHtml(title || 'Untitled')}</title>
+<!--[if gte mso 9]><xml><w:WordDocument><w:View>Print</w:View><w:Zoom>100</w:Zoom><w:DoNotOptimizeForBrowser/></w:WordDocument></xml><![endif]-->
+<style>
+  body { font-family: Calibri, Georgia, serif; font-size: 12pt; line-height: 1.5; color: #1f1f1f; }
+  h1 { font-size: 22pt; margin-bottom: 18pt; }
+  h2 { font-size: 17pt; }
+  h3 { font-size: 13pt; }
+</style>
+</head>
+<body>
+<h1>${escapeHtml(title || 'Untitled')}</h1>
+${bodyHtml && bodyHtml.trim() ? bodyHtml : '<p>&nbsp;</p>'}
+</body>
+</html>`
+  if (isNative) return shareFile(`${filename || 'Untitled'}.doc`, '\ufeff' + doc)
+  const blob = new Blob(['\ufeff', doc], { type: 'application/msword' })
+  const url = URL.createObjectURL(blob)
+  const a = document.createElement('a')
+  a.href = url
+  a.download = `${filename || 'Untitled'}.doc`
+  a.click()
+  URL.revokeObjectURL(url)
+}
+
+// ---- Backspace at the edges of a page ----
+// Every page is its own editable box and the title is its own input, so the browser's Backspace stops
+// dead at a boundary. Treat the entry as one continuous document instead:
+//   start of page 1  -> hop up into the title (like Notes apps)
+//   start of page N  -> pull the page up into the previous one; an empty page simply disappears
+const isBlankPage = (el) => !el.textContent.replace(/[\u200b\u00a0\s]/g, '') && !el.querySelector('img, hr, table, video, iframe')
+function caretAtStartOf(root) {
+  const sel = window.getSelection()
+  if (!sel || !sel.rangeCount || !sel.isCollapsed || !root.contains(sel.anchorNode)) return false
+  const probe = document.createRange()
+  probe.selectNodeContents(root)
+  probe.setEnd(sel.anchorNode, sel.anchorOffset)
+  const before = probe.cloneContents()
+  // text, an empty line (<br>), a list item or a picture before the caret all mean "not at the start"
+  return !before.textContent.replace(/\u200b/g, '') && !before.querySelector('br, img, hr, table, li, video, iframe')
+}
+function pullPageUp(index, { pageRefs, stateRef, setFiles, setActivePageIndex, setSaveState }) {
+  const el = pageRefs.current[index]
+  const prev = pageRefs.current[index - 1]
+  if (!el || !prev) return
+  if (isBlankPage(prev)) prev.innerHTML = ''
+  // note where the old text ends so the caret lands exactly on the join
+  let end = prev
+  while (end.lastChild) end = end.lastChild
+  const caret = document.createRange()
+  if (end.nodeType === 3) caret.setStart(end, end.length)
+  else if (end.nodeName === 'BR') caret.setStartBefore(end)
+  else caret.setStart(end, end.childNodes.length)
+  caret.collapse(true)
+  if (!isBlankPage(el)) prev.insertAdjacentHTML('beforeend', el.innerHTML)
+  if (!prev.firstChild) prev.innerHTML = '<br>'
+  const id = stateRef.current.activeId
+  setFiles(files => files.map(f => {
+    if (f.id !== id) return f
+    const pages = pagesOf(f)
+      .map((p, i) => ({ ...p, content: pageRefs.current[i]?.innerHTML ?? p.content ?? '' }))
+      .filter((_, i) => i !== index)
+    return { ...f, pages, content: pages.map(p => p.content).join(''), updatedAt: Date.now() }
+  }))
+  setActivePageIndex(index - 1)
+  setSaveState('unsaved')
+  prev.focus()
+  const sel = window.getSelection()
+  sel.removeAllRanges()
+  sel.addRange(caret)
+  prev.scrollIntoView({ block: 'nearest' })
+}
+// returns true when it took over the keypress
+function backspaceAtPageEdge(e, ctx) {
+  if (e.isComposing || e.defaultPrevented) return false
+  const t = e.target
+  const node = t && t.nodeType === 1 ? t : t?.parentElement
+  const root = node?.closest?.('.canvas-input')
+  if (!root || !root.isContentEditable || !caretAtStartOf(root)) return false
+  const anchor = window.getSelection().anchorNode
+  const host = anchor && anchor.nodeType === 1 ? anchor : anchor?.parentElement
+  if (host?.closest('td, th')) return false // table cells keep the browser's behaviour
+  const index = ctx.pageRefs.current.indexOf(root)
+  if (index < 0) return false
+  if (index === 0) {
+    // the phone layout keeps the title in the top bar, so use whichever title box is on screen
+    const title = [root.closest('.canvas-page')?.querySelector('.canvas-title'), root.closest('.app')?.querySelector('.m-word-title')].find(t => t?.offsetParent)
+    if (!title || title.disabled) return false
+    e.preventDefault()
+    title.focus()
+    title.setSelectionRange(title.value.length, title.value.length)
+    return true
+  }
+  const prev = ctx.pageRefs.current[index - 1]
+  if (!prev || !prev.isContentEditable) return false
+  e.preventDefault()
+  pullPageUp(index, ctx)
+  return true
+}
+
+// A button that opens a small floating panel (colour palette, "more" list, export menu ...).
+// The panel is positioned with `fixed`, so the ribbon's scrolling area can never clip it.
+function RibbonMenu({ open, onToggle, trigger, title, triggerClass = 'ribbon-btn', align = 'left', disabled, children }) {
+  const btnRef = useRef(null)
+  const [pos, setPos] = useState(null)
+  useLayoutEffect(() => {
+    if (!open || !btnRef.current) { setPos(null); return }
+    const r = btnRef.current.getBoundingClientRect()
+    setPos({ top: r.bottom + 6, left: r.left, right: window.innerWidth - r.right })
+  }, [open])
+  let style = { visibility: 'hidden' }
+  if (pos) style = align === 'right' ? { top: pos.top, right: Math.max(8, pos.right) } : { top: pos.top, left: Math.max(8, Math.min(pos.left, window.innerWidth - 268)) }
+  return (
+    <>
+      <button ref={btnRef} type="button" className={triggerClass + (open ? ' open' : '')} onClick={onToggle} title={title} aria-label={title} aria-haspopup="menu" aria-expanded={!!open} disabled={disabled} data-ribbon-menu>{trigger}</button>
+      {open && (
+        <div className="ribbon-pop" role="menu" style={style} onMouseDown={(e) => { if (e.target.closest('button')) e.preventDefault() }}>{children}</div>
+      )}
+    </>
+  )
+}
+
+function App() {
+  // ---- persistence ----
+  const [loaded, setLoaded] = useState(false)
+  const [files, setFiles] = useState([])
+  const [folders, setFolders] = useState(DEFAULT_FOLDERS)
+  const [theme, setTheme] = useState('dark')
+  const [sidebarCollapsed, setSidebarCollapsed] = useState(false)
+  const [mobileSeg, setMobileSeg] = useState('entries')
+  const [foldersEditing, setFoldersEditing] = useState(false) // phone Folders page: Edit mode shows rename/delete
+  const [viewPref, setViewPref] = useState('auto')
+  const [narrow, setNarrow] = useState(isNarrowNow)
+  const isMobile = viewPref === 'mobile' || (viewPref === 'auto' && narrow)
+  const framed = isMobile && !narrow // phone layout on a wide window: show it inside a phone frame
+  const [gearOpen, setGearOpen] = useState(false)
+  const [foldersExpanded, setFoldersExpanded] = useState(true)
+  const saveTimer = useRef(null)
+  const saveBlockedRef = useRef(false) // set when stored data couldn't be read, so we never overwrite it with an empty app
+  const pageRefs = useRef([])
+  const stateRef = useRef({})
+  const swipeRef = useRef(null)        // the swipe gesture in progress
+  const openSwipeRef = useRef(null)    // the row currently held open ({ id, el })
+  const lastSwipeAt = useRef(0)
+  const pressRef = useRef(null)       // press-and-hold timer for an entry
+  const lastLongPress = useRef(0)
+
+  const [activeId, setActiveId] = useState(null)
+  const [activePageIndex, setActivePageIndex] = useState(0)
+  const [saveState, setSaveState] = useState('saved')
+  const [font, setFont] = useState(FONTS[0])
+  const [appView, setAppView] = useState('home')
+  const [ribbonTab, setRibbonTab] = useState('Home')
+  const [ribbonCollapsed, setRibbonCollapsed] = useState(isNarrowNow)
+  const [splashDone, setSplashDone] = useState(false)
+  const finishSplash = useCallback(() => setSplashDone(true), [])
+  const [titleTyped, setTitleTyped] = useState(false) // lets someone really type "Untitled" as a title
+  const [openMenu, setOpenMenu] = useState(null) // which ribbon pop-up menu is open ('fg', 'hl', 'export' ...)
+  const [ribbonPeek, setRibbonPeek] = useState(false) // desktop: collapsed ribbon shown temporarily, like Word
+  const [dialog, setDialog] = useState(null)
+  const [fmt, setFmt] = useState({})
+  const dialogResolve = useRef(null)
+  const savedRange = useRef(null)
+  const [mobileRibbon, setMobileRibbon] = useState(false)
+  const [mobileMore, setMobileMore] = useState(false)
+  const [mobileFind, setMobileFind] = useState(false)
+  const [mSheetTab, setMSheetTab] = useState('Text')
+  const [mSymbolsOpen, setMSymbolsOpen] = useState(false)
+  const [findText, setFindText] = useState('')
+  const [replaceText, setReplaceText] = useState('')
+  const [findCase, setFindCase] = useState(false)
+  const [findReplace, setFindReplace] = useState(false)
+  const [findCount, setFindCount] = useState(0)
+  const [findIdx, setFindIdx] = useState(0)
+  const matchesRef = useRef([])
+  const findInputRef = useRef(null)
+  const imageInputRef = useRef(null)
+  const [hlColor, setHlColor] = useState('#ffe14d')
+  const [fgColor, setFgColor] = useState('#e00000')
+  const [search, setSearch] = useState('')
+  const [kebabOpen, setKebabOpen] = useState(false)
+  const [viewMode, setViewMode] = useState('grid')
+  const [sortMode, setSortMode] = useState('recent')
+  const [sortDir, setSortDir] = useState('desc')
+  const [navFilter, setNavFilter] = useState(NAV.ALL)
+  const [selectionMode, setSelectionMode] = useState(false)
+  const [selectedIds, setSelectedIds] = useState(() => new Set())
+  const [selectionMoveOpen, setSelectionMoveOpen] = useState(false)
+  const [selectionMoreOpen, setSelectionMoreOpen] = useState(false)
+  const [photoPickerOpen, setPhotoPickerOpen] = useState(false)
+  const [toast, setToast] = useState('')
+  const [undo, setUndo] = useState(null) // the entry just swiped to Trash, while it can be undone in one tap
+  const [zoom, setZoom] = useState(100)
+  const [zoomHudOn, setZoomHudOn] = useState(false)
+  const zoomRef = useRef(100)
+  const zoomHudTimer = useRef(0)
+  const [readingView, setReadingView] = useState(false)
+  const persistContentRef = useRef(null)
+  const [pagesView, setPagesView] = useState(false) // phone: false = normal view (screen-wide pages), true = Page layout (real-size pages, like Word's Print Layout)
+  const canvasRef = useRef(null)
+  const [spellCheckOn, setSpellCheckOn] = useState(false)
+  const kebabRef = useRef(null)
+  const gearRef = useRef(null)
+  const photoPickerRef = useRef(null)
+  const importInputRef = useRef(null)
+
+  const [editingFolderId, setEditingFolderId] = useState(null)
+  const [editingFolderName, setEditingFolderName] = useState('')
+  const [profileName] = useState('Guest')
+  const [profileMenuOpen, setProfileMenuOpen] = useState(false)
+  const profileRef = useRef(null)
+
+  const active = files.find(f => f.id === activeId) ?? files[0]
+  const activePages = pagesOf(active)
+  const isFolderView = folders.some(f => f.id === navFilter)
+  const isTrashView = navFilter === NAV.TRASH
+  // keep the latest values handy for event handlers and timers (updated after each render, before effects run)
+  useLayoutEffect(() => {
+    stateRef.current = { files, folders, theme, sidebarCollapsed, foldersExpanded, activeId, activePages, viewPref }
+  })
+
+  // the screen state that only exists in one layout is reset whenever the layout flips
+  const resetForLayout = (mobile) => {
+    setRibbonCollapsed(mobile)
+    setRibbonPeek(false)
+    setMobileRibbon(false)
+    setMobileMore(false)
+    setMobileFind(false)
+    if (!mobile) setMobileSeg('entries')
+  }
+
+  // phone: keep the chosen folder's chip visible in the scrolling chip row
+  useEffect(() => {
+    if (appView !== 'home' || mobileSeg !== 'entries') return
+    document.querySelector('.m-chips .m-chip.on')?.scrollIntoView?.({ inline: 'center', block: 'nearest' })
+  }, [navFilter, mobileSeg, appView])
+
+  // Page layout on a phone: Samsung Notes-style A4 pages that fill the screen width
+  const pagesActive = isMobile && !pagesView // phone, normal view: A4 sheets as wide as the screen
+  const wordLayout = isMobile && pagesView // phone, Page layout: real A4 sheets shrunk to fit, like Word's Print Layout
+  const [fitScale, setFitScale] = useState(1)
+  // one way to change zoom: snaps to 5%, stays within 50-200%, flashes the % badge
+  const changeZoom = useCallback((next) => {
+    setZoom(prev => {
+      const raw = typeof next === 'function' ? next(prev) : next
+      return Math.max(50, Math.min(200, Math.round(raw / 5) * 5))
+    })
+    setZoomHudOn(true)
+    clearTimeout(zoomHudTimer.current)
+    zoomHudTimer.current = setTimeout(() => setZoomHudOn(false), 900)
+  }, [])
+
+  // Keep the toolbar in step with the text under the cursor, like Word does: B / I / U, lists, alignment,
+  // heading style, font and size light up, Cut / Copy know whether something is selected, and Undo / Redo
+  // grey out when there is nothing left to undo or redo.
+  const readFmtRef = useRef(() => {})
+  const undoArmedRef = useRef(false) // the browser's undo list can still hold the previous entry's edits, so wait for a real edit
+  useEffect(() => { undoArmedRef.current = false; readFmtRef.current() }, [activeId, appView])
+  useEffect(() => {
+    const read = () => {
+      const q = (c) => { try { return document.queryCommandState(c) } catch { return false } }
+      const v = (c) => { try { return String(document.queryCommandValue(c) || '') } catch { return '' } }
+      const en = (c) => { try { return document.queryCommandEnabled(c) } catch { return false } }
+      const sel = window.getSelection()
+      const editors = pageRefs.current.filter(Boolean)
+      const inEditor = !!sel && sel.rangeCount > 0 && editors.some(el => el.contains(sel.anchorNode))
+      const next = {
+        hasSel: inEditor && !sel.isCollapsed,
+        undo: undoArmedRef.current && en('undo'),
+        redo: undoArmedRef.current && en('redo'),
+      }
+      if (inEditor) {
+        const first = (x) => x.split(',')[0].replace(/["']/g, '').trim().toLowerCase()
+        const name = first(v('fontName'))
+        const block = v('formatBlock').toLowerCase().replace(/[<>]/g, '')
+        const size = v('fontSize')
+        Object.assign(next, {
+          bold: q('bold'), italic: q('italic'), underline: q('underline'), strike: q('strikeThrough'),
+          sub: q('subscript'), sup: q('superscript'), ul: q('insertUnorderedList'), ol: q('insertOrderedList'),
+          justifyLeft: q('justifyLeft'), justifyCenter: q('justifyCenter'), justifyRight: q('justifyRight'), justifyFull: q('justifyFull'),
+          block: /^h[1-3]$/.test(block) ? block : 'p',
+          fontName: FONTS.find(f => first(f) === name) || '',
+          fontSize: SIZES.some(z => z.value === size) ? size : '',
+        })
+      }
+      setFmt(prev => {
+        const merged = { ...prev, ...next }
+        return Object.keys(merged).every(k => prev[k] === merged[k]) ? prev : merged
+      })
+    }
+    readFmtRef.current = read
+    const onInput = (e) => {
+      if (e.target?.isContentEditable) undoArmedRef.current = true
+      read()
+    }
+    document.addEventListener('selectionchange', read)
+    document.addEventListener('input', onInput, true)
+    return () => {
+      document.removeEventListener('selectionchange', read)
+      document.removeEventListener('input', onInput, true)
+    }
+  }, [])
+
+  // tint the phone status bar to the active theme
+  useEffect(() => {
+    const id = requestAnimationFrame(() => {
+      const el = document.querySelector('.app')
+      if (!el) return
+      const c = getComputedStyle(el).getPropertyValue('--panel').trim()
+      if (!c) return
+      let m = document.querySelector('meta[name="theme-color"]')
+      if (!m) { m = document.createElement('meta'); m.name = 'theme-color'; document.head.appendChild(m) }
+      m.content = c
+    })
+    return () => cancelAnimationFrame(id)
+  }, [theme, appView])
+
+  useEffect(() => {
+    let cancelled = false
+    async function load() {
+      let finalFiles = [makeFile({ name: 'Untitled' })]
+      let finalFolders = DEFAULT_FOLDERS
+      let finalTheme = 'dark'
+      let finalCollapsed = false
+      let finalExpanded = true
+      let finalView = 'auto'
+      let parsed = null
+      let loadMessage = ''
+      const res = await readKey(STORAGE_KEY)
+      if (res.value) {
+        try { parsed = parseSaved(res.value) } catch { /* unreadable: fall back to a backup below */ }
+      }
+      if (!parsed && (res.value || res.error)) {
+        // The saved data exists but could not be read. Never start over silently: try the backups first.
+        if (res.value) { try { await writeKey(CORRUPT_KEY, res.value) } catch { /* keep going */ } }
+        for (const key of [BACKUP_KEY, PRE_UPDATE_KEY]) {
+          const b = await readKey(key)
+          if (!b.value) continue
+          try { parsed = parseSaved(b.value); loadMessage = 'Restored your notes from a backup'; break } catch { /* next backup */ }
+        }
+        if (!parsed) {
+          // nothing readable: run with a blank page but do NOT overwrite what is stored
+          saveBlockedRef.current = true
+          loadMessage = "Couldn't read your saved notes. Saving is paused so nothing gets overwritten."
+        }
+      }
+      if (parsed) {
+        // first launch after an update: keep a copy of the data exactly as the previous version left it
+        if (parsed.appVersion !== APP_VERSION && res.value) {
+          try { await writeKey(PRE_UPDATE_KEY, res.value) } catch { /* best effort */ }
+        }
+        if (Array.isArray(parsed.files) && parsed.files.length) finalFiles = parsed.files.map(normalizeFile)
+        if (Array.isArray(parsed.folders)) {
+          const cleaned = parsed.folders
+            .filter(f => f && typeof f.id === 'string' && typeof f.name === 'string')
+            .map((f, i) => ({ ...f, color: f.color || colorForIndex(i) }))
+          if (cleaned.length) finalFolders = cleaned
+        }
+        if (parsed.theme && THEMES.includes(parsed.theme)) finalTheme = parsed.theme
+        if (typeof parsed.sidebarCollapsed === 'boolean') finalCollapsed = parsed.sidebarCollapsed
+        if (typeof parsed.foldersExpanded === 'boolean') finalExpanded = parsed.foldersExpanded
+      }
+      // notes pointing at a folder that no longer exists would vanish from every folder: re-home them
+      const knownFolders = new Set(finalFolders.map(f => f.id))
+      finalFiles = finalFiles.map(f => (knownFolders.has(f.folder) ? f : { ...f, folder: finalFolders[0].id }))
+      if (!cancelled) {
+        setFiles(finalFiles)
+        setFolders(finalFolders)
+        setTheme(finalTheme)
+        setSidebarCollapsed(finalCollapsed)
+        setFoldersExpanded(finalExpanded)
+        setViewPref(finalView)
+        resetForLayout(finalView === 'mobile' || (finalView === 'auto' && isNarrowNow()))
+        setActiveId(finalFiles[0].id)
+        setLoaded(true)
+        if (loadMessage) setToast(loadMessage)
+      }
+    }
+    load()
+    return () => { cancelled = true }
+  }, [])
+
+  // ---- system Back: Android back button / swipe-back gesture, browser Back ----
+  // The app is one page, so without this the gesture leaves the app. While anything can be "stepped back"
+  // from (a menu, a dialog, an open entry, a folder...) we keep one extra history entry; Back pops it and
+  // closes the top-most layer instead. At the home screen there is nothing to close, so Back exits as usual.
+  const backLayersRef = useRef([])
+  const backGuardRef = useRef({ armed: false, skipPop: false, pending: false })
+  const [, setBackTick] = useState(0)
+  useEffect(() => {
+    const onPop = () => {
+      const g = backGuardRef.current
+      g.armed = false
+      g.pending = false
+      if (g.skipPop) { g.skipPop = false; setBackTick(t => t + 1); return }
+      const layers = backLayersRef.current
+      if (layers.length) layers[layers.length - 1]()
+    }
+    window.addEventListener('popstate', onPop)
+    return () => window.removeEventListener('popstate', onPop)
+  }, [])
+  // Native app (Android gesture / hardware Back): the Capacitor App plugin delivers Back to us directly, which is
+  // far more reliable than browser-history tricks inside a WebView. With a listener registered Capacitor no longer
+  // closes the app by itself, so we close the top-most layer and only exit from the bare home screen.
+  const isNative = Capacitor.isNativePlatform()
+  useEffect(() => {
+    if (!isNative) return undefined
+    let cancelled = false
+    let handle = null
+    import('@capacitor/app').then(({ App: CapApp }) => {
+      CapApp.addListener('backButton', () => {
+        const layers = backLayersRef.current
+        if (layers.length) layers[layers.length - 1]()
+        else CapApp.exitApp()
+      }).then(h => { if (cancelled) h.remove(); else handle = h })
+    }).catch(() => { /* plugin missing: fall back to the history-based Back below */ })
+    return () => { cancelled = true; if (handle) handle.remove() }
+  }, [isNative])
+  useEffect(() => {
+    if (isNative) return
+    const g = backGuardRef.current
+    const n = backLayersRef.current.length
+    if (n > 0 && !g.armed && !g.pending) {
+      try { window.history.pushState({ wsBack: true }, ''); g.armed = true } catch { /* no history here */ }
+    } else if (n === 0 && g.armed) {
+      // closed with the on-screen buttons: drop the extra entry quietly. Mark it dropped straight away, because
+      // the screen re-renders several times before the browser answers, and a second back() would leave the app.
+      g.skipPop = true
+      g.armed = false
+      g.pending = true
+      window.history.back()
+      setTimeout(() => { if (g.pending) { g.pending = false; g.skipPop = false; setBackTick(t => t + 1) } }, 800)
+    }
+  })
+
+  useEffect(() => {
+    if (!loaded) return
+    if (saveTimer.current) clearTimeout(saveTimer.current)
+    saveTimer.current = setTimeout(() => {
+      if (saveBlockedRef.current) return
+      storeSave(STORAGE_KEY, buildSnapshot({ files, folders, theme, sidebarCollapsed, foldersExpanded, viewPref }))
+        .then(() => setSaveState('saved'))
+        .catch(() => { /* best effort — keep working even if a save fails */ })
+    }, 600)
+    return () => clearTimeout(saveTimer.current)
+  }, [files, folders, theme, sidebarCollapsed, foldersExpanded, viewPref, loaded])
+
+  // Write right away when the app goes to the background or closes, instead of waiting for the autosave delay
+  useEffect(() => {
+    const flush = () => {
+      if (!loaded || saveBlockedRef.current) return
+      const snap = stateRef.current
+      if (!snap.files) return
+      storeSave(STORAGE_KEY, buildSnapshot(snap)).catch(() => {})
+    }
+    const onHide = () => { if (document.visibilityState === 'hidden') flush() }
+    document.addEventListener('visibilitychange', onHide)
+    window.addEventListener('pagehide', flush)
+    return () => {
+      document.removeEventListener('visibilitychange', onHide)
+      window.removeEventListener('pagehide', flush)
+    }
+  }, [loaded])
+
+  useEffect(() => {
+    const bg = THEME_BG[theme] ?? '#ffffff'
+    document.documentElement.style.background = bg
+    document.body.style.background = bg
+  }, [theme])
+
+  useEffect(() => {
+    if (!loaded || appView !== 'editor') return
+    const all = stateRef.current.files || []
+    const cur = all.find(f => f.id === activeId) ?? all[0] // read through the ref so typing doesn't re-run this
+    if (!cur) return
+    pagesOf(cur).forEach((page, i) => {
+      const el = pageRefs.current[i]
+      if (!el) return
+      if (document.activeElement === el) return
+      if (el.innerHTML !== (page.content || '')) el.innerHTML = page.content || ''
+    })
+  }, [activeId, loaded, appView, activePages.length])
+
+  // ---- auto-pagination: text that runs past the bottom of a page flows onto the next one ----
+  const paginateRef = useRef(null)
+  const pendingCaretRef = useRef(false)
+  const canPaginate = loaded && appView === 'editor' && !!active && !active.locked && !readingView
+  useEffect(() => { // a page was added or removed by pagination: put the caret back and let the new page flow on
+    if (!pendingCaretRef.current) return
+    pendingCaretRef.current = false
+    const idx = restoreCaret(pageRefs.current.slice(0, activePages.length))
+    if (idx >= 0) setActivePageIndex(idx)
+    persistContentRef.current?.()
+    paginateRef.current?.({})
+  }, [activePages.length])
+  useEffect(() => { // opening an entry, or changing the page size / margins / spacing / font: re-flow everything
+    if (!canPaginate) return undefined
+    const run = () => paginateRef.current?.({ shrink: true })
+    const id = requestAnimationFrame(run)
+    document.fonts?.ready?.then(run)
+    return () => cancelAnimationFrame(id)
+  }, [canPaginate, activeId, active?.orientation, active?.margins, active?.lineSpacing, active?.columns, active?.pageBorder, font, theme, pagesView, isMobile, pagesActive])
+  useEffect(() => { // a picture finishing loading makes its page taller
+    if (!canPaginate) return undefined
+    const onLoad = (e) => { if (e.target?.tagName === 'IMG' && e.target.closest?.('.canvas-input')) paginateRef.current?.({}) }
+    document.addEventListener('load', onLoad, true)
+    return () => document.removeEventListener('load', onLoad, true)
+  }, [canPaginate])
+
+  useEffect(() => {
+    if (!gearOpen) return
+    const onDown = (e) => { if (gearRef.current && !gearRef.current.contains(e.target)) setGearOpen(false) }
+    const onKey = (e) => { if (e.key === 'Escape') setGearOpen(false) }
+    window.addEventListener('mousedown', onDown)
+    window.addEventListener('keydown', onKey)
+    return () => { window.removeEventListener('mousedown', onDown); window.removeEventListener('keydown', onKey) }
+  }, [gearOpen])
+
+  useEffect(() => {
+    if (!window.matchMedia) return
+    const mq = window.matchMedia(NARROW_QUERY)
+    const onChange = () => {
+      setNarrow(mq.matches)
+      // only an automatic layout follows the window; a forced one stays put
+      if (stateRef.current.viewPref === 'auto') resetForLayout(mq.matches)
+    }
+    mq.addEventListener?.('change', onChange)
+    return () => mq.removeEventListener?.('change', onChange)
+  }, [])
+
+  useEffect(() => {
+    if (!kebabOpen) return
+    const onClick = (e) => { if (kebabRef.current && !kebabRef.current.contains(e.target)) setKebabOpen(false) }
+    window.addEventListener('mousedown', onClick)
+    return () => window.removeEventListener('mousedown', onClick)
+  }, [kebabOpen])
+
+  useEffect(() => {
+    if (!photoPickerOpen) return
+    const onClick = (e) => { if (photoPickerRef.current && !photoPickerRef.current.contains(e.target)) setPhotoPickerOpen(false) }
+    window.addEventListener('mousedown', onClick)
+    return () => window.removeEventListener('mousedown', onClick)
+  }, [photoPickerOpen])
+
+  useEffect(() => {
+    if (!profileMenuOpen) return
+    const onClick = (e) => { if (profileRef.current && !profileRef.current.contains(e.target)) setProfileMenuOpen(false) }
+    window.addEventListener('mousedown', onClick)
+    return () => window.removeEventListener('mousedown', onClick)
+  }, [profileMenuOpen])
+
+  // Like Word: a tap or click outside the More menu or the ribbon closes it (Esc does too).
+  // We wait for the pointer to lift in about the same spot, so scrolling the page doesn't close anything.
+  useEffect(() => {
+    if (!mobileMore && !mobileRibbon && !ribbonPeek) return
+    let start = null
+    const onDown = (e) => { start = { x: e.clientX, y: e.clientY, target: e.target } }
+    const onUp = (e) => {
+      const s = start
+      start = null
+      if (!s || Math.hypot(e.clientX - s.x, e.clientY - s.y) > 10) return
+      const inside = (selector) => !!s.target.closest?.(selector)
+      if (inside('.dlg-backdrop')) return // a dialog opened from the menu handles its own clicks
+      if (!inside('.m-word-more-wrap')) setMobileMore(false)
+      // the toolbars that open or work alongside the ribbon don't count as "outside"
+      const onPhone = window.matchMedia?.('(max-width: 720px)').matches
+      if (!inside('.word-ribbon, .m-word-bar, .m-format, .m-sheet, .find-panel') && !(onPhone && inside('.canvas'))) { setMobileRibbon(false); setRibbonPeek(false) }
+    }
+    const onKey = (e) => {
+      if (e.key !== 'Escape') return
+      setMobileMore(false); setMobileRibbon(false); setRibbonPeek(false)
+    }
+    // capture phase, so elements that stop propagation can't block it
+    window.addEventListener('pointerdown', onDown, true)
+    window.addEventListener('pointerup', onUp, true)
+    window.addEventListener('keydown', onKey)
+    return () => {
+      window.removeEventListener('pointerdown', onDown, true)
+      window.removeEventListener('pointerup', onUp, true)
+      window.removeEventListener('keydown', onKey)
+    }
+  }, [mobileMore, mobileRibbon, ribbonPeek])
+
+  // a ribbon pop-up closes when you click elsewhere or press Esc
+  useEffect(() => {
+    if (!openMenu) return undefined
+    const onDown = (e) => { if (!e.target.closest?.('.ribbon-pop, [data-ribbon-menu]')) setOpenMenu(null) }
+    const onKey = (e) => { if (e.key === 'Escape') { e.stopPropagation(); setOpenMenu(null) } }
+    document.addEventListener('pointerdown', onDown, true)
+    document.addEventListener('keydown', onKey, true)
+    return () => { document.removeEventListener('pointerdown', onDown, true); document.removeEventListener('keydown', onKey, true) }
+  }, [openMenu])
+
+  useEffect(() => {
+    if (!toast || !splashDone) return // don't let a startup warning time out behind the loading screen
+    const t = setTimeout(() => setToast(''), 2200)
+    return () => clearTimeout(t)
+  }, [toast, splashDone])
+
+  useEffect(() => {
+    if (!undo) return
+    const t = setTimeout(() => setUndo(null), 6000)
+    return () => clearTimeout(t)
+  }, [undo])
+
+  useEffect(() => {
+    if (!selectionMoveOpen && !selectionMoreOpen) return
+    const onKey = (e) => { if (e.key === 'Escape') { setSelectionMoveOpen(false); setSelectionMoreOpen(false) } }
+    window.addEventListener('keydown', onKey)
+    return () => window.removeEventListener('keydown', onKey)
+  }, [selectionMoveOpen, selectionMoreOpen])
+
+  const collectPagesFromDom = (file) => {
+    const current = pagesOf(file)
+    return current.map((p, i) => ({
+      ...p,
+      content: pageRefs.current[i]?.innerHTML ?? p.content ?? '',
+    }))
+  }
+
+  const persistContent = () => {
+    const id = stateRef.current.activeId
+    if (!id) return
+    const cur = stateRef.current.files?.find(f => f.id === id)
+    setFiles(prev => prev.map(f => {
+      if (f.id !== id) return f
+      const pages = collectPagesFromDom(f)
+      if (!pagesDiffer(pagesOf(f), pages)) return f // nothing was actually edited: keep the old date
+      return { ...f, pages, content: pages.map(p => p.content).join(''), updatedAt: Date.now() }
+    }))
+    if (!cur || pagesDiffer(pagesOf(cur), collectPagesFromDom(cur))) setSaveState('unsaved')
+  }
+
+  useLayoutEffect(() => { persistContentRef.current = persistContent })
+
+  const paginate = ({ shrink = false } = {}) => {
+    if (!canPaginate || !active) return
+    const count = activePages.length
+    const els = pageRefs.current.slice(0, count)
+    if (els.length !== count) return
+    const res = paginateDom(els, { landscape: active.orientation === 'landscape', shrink, a4: isMobile })
+    if (!res.changed && res.created === null && !res.removed.length) { restoreCaret(els); return }
+    const id = activeId
+    setFiles(prev => prev.map(f => {
+      if (f.id !== id) return f
+      let pages = collectPagesFromDom(f).filter((_, i) => !res.removed.includes(i))
+      if (res.created !== null) pages = [...pages, makePage(res.created)]
+      return { ...f, pages, content: pages.map(p => p.content).join(''), updatedAt: Date.now() }
+    }))
+    setSaveState('unsaved')
+    if (res.created !== null || res.removed.length) {
+      pendingCaretRef.current = true
+      if (res.removed.length) setActivePageIndex(i => Math.min(i, count - res.removed.length - 1))
+    } else {
+      const idx = restoreCaret(els)
+      if (idx >= 0) setActivePageIndex(idx)
+    }
+  }
+  useLayoutEffect(() => { paginateRef.current = paginate })
+
+  const saveDocument = async () => {
+    const snap = stateRef.current
+    const id = snap.activeId
+    const nextFiles = (snap.files || []).map(f => {
+      if (f.id !== id) return normalizeFile(f)
+      const pages = collectPagesFromDom(f)
+      if (!pagesDiffer(pagesOf(f), pages)) return normalizeFile(f) // only viewed: leave the modified date alone
+      return { ...f, pages, content: pages.map(p => p.content).join(''), updatedAt: Date.now() }
+    })
+    setFiles(nextFiles)
+    if (saveBlockedRef.current) { setToast("Saving is paused: your saved notes couldn't be read"); return }
+    try {
+      await storeSave(STORAGE_KEY, buildSnapshot(snap, nextFiles))
+      setSaveState('saved')
+      setToast('Saved')
+    } catch {
+      setToast("Couldn't save")
+    }
+  }
+
+  const getEditor = () => pageRefs.current[activePageIndex] ?? pageRefs.current[0]
+  const scrollToMatch = (i) => {
+    const m = matchesRef.current[i]
+    if (!m) return
+    const el = m.node.parentElement
+    el?.scrollIntoView({ block: 'center', behavior: 'smooth' })
+    if (!(window.CSS?.highlights && typeof Highlight !== 'undefined')) {
+      const sel = window.getSelection(); sel.removeAllRanges(); sel.addRange(rangeOf(m)) // old webviews: show the match as a selection
+    }
+  }
+  const stepFind = (dir) => {
+    const n = matchesRef.current.length
+    if (!n) return
+    const next = (Math.min(findIdx, n - 1) + dir + n) % n
+    setFindIdx(next)
+    scrollToMatch(next)
+  }
+  const openFind = (withReplace = false) => {
+    const sel = window.getSelection()
+    const picked = sel && sel.rangeCount && !sel.isCollapsed && getEditor()?.contains(sel.anchorNode) ? sel.toString() : ''
+    if (picked && picked.length < 80 && !picked.includes('\n')) { setFindText(picked); setFindIdx(0) }
+    setFindReplace(r => withReplace || r)
+    setMobileFind(true)
+    setMobileMore(false)
+    setTimeout(() => { findInputRef.current?.focus(); findInputRef.current?.select() }, 0)
+  }
+  const closeFind = () => { setMobileFind(false); setFindText(''); setFindIdx(0); setReplaceText(''); setFindReplace(false); clearFindHighlights() }
+
+  // keep match list + highlights in sync with the search text and the document
+  useEffect(() => {
+    matchesRef.current = mobileFind && findText ? collectMatches(pageRefs.current, findText, findCase) : []
+    setFindCount(matchesRef.current.length)
+    const list = matchesRef.current
+    if (!list.length) { clearFindHighlights(); return }
+    const idx = Math.min(findIdx, list.length - 1) // findIdx can run past the end after an edit; clamp instead of storing it again
+    try {
+      if (window.CSS?.highlights && typeof Highlight !== 'undefined') {
+        window.CSS.highlights.set('ws-find', new Highlight(...list.map(rangeOf)))
+        if (list[idx]) window.CSS.highlights.set('ws-find-current', new Highlight(rangeOf(list[idx])))
+        else window.CSS.highlights.delete('ws-find-current')
+      }
+    } catch { /* highlighting is a nicety */ }
+  }, [mobileFind, findText, findCase, findIdx, files, activeId])
+  useEffect(() => { // jump to the first match when the search text changes
+    if (!mobileFind || !findText) return
+    const t = setTimeout(() => scrollToMatch(0), 0)
+    return () => clearTimeout(t)
+  }, [mobileFind, findText, findCase])
+
+  useEffect(() => {
+    const onKey = (e) => {
+      const mod = e.ctrlKey || e.metaKey
+      const k = e.key.toLowerCase()
+      if (mod && k === 's') {
+        e.preventDefault()
+        saveDocument()
+      } else if (mod && !e.shiftKey && !e.altKey && appView === 'editor' && active) {
+        if (k === 'f') { e.preventDefault(); openFind(false) }
+        else if (k === 'h') { e.preventDefault(); openFind(true) }
+        else if (k === 'p') { e.preventDefault(); window.print() }
+      }
+    }
+    window.addEventListener('keydown', onKey)
+    window.addEventListener('beforeunload', persistContent)
+    return () => {
+      window.removeEventListener('keydown', onKey)
+      window.removeEventListener('beforeunload', persistContent)
+    }
+  })
+
+  // keep "current page" in step with what's on screen, so page actions (like
+  // Delete page in the phone menu) act on the page the person is looking at
+  useEffect(() => {
+    if (appView !== 'editor' || typeof IntersectionObserver === 'undefined') return undefined
+    const root = canvasRef.current
+    if (!root) return undefined
+    const visible = new Map()
+    const io = new IntersectionObserver((entries) => {
+      entries.forEach(e => visible.set(e.target, e.intersectionRect.height))
+      let best = -1
+      let bestH = 0
+      pageRefs.current.forEach((el, i) => {
+        const h = visible.get(el?.closest('.canvas-page-wrap')) || 0
+        if (h > bestH + 1) { bestH = h; best = i }
+      })
+      if (best >= 0) setActivePageIndex(prev => (prev === best ? prev : best))
+    }, { root, threshold: [0, 0.1, 0.25, 0.4, 0.55, 0.7, 0.85, 1] })
+    pageRefs.current.slice(0, activePages.length).forEach(el => {
+      const wrap = el?.closest('.canvas-page-wrap')
+      if (wrap) io.observe(wrap)
+    })
+    return () => io.disconnect()
+  }, [appView, activeId, activePages.length])
+
+  // Page layout on a phone: a small "2 / 5" bubble shows while scrolling, then fades (like Samsung Notes)
+  const [pageHud, setPageHud] = useState(false)
+  useEffect(() => {
+    if (!isMobile || appView !== 'editor') return undefined
+    const el = canvasRef.current
+    if (!el) return undefined
+    let t
+    const onScroll = () => { setPageHud(true); clearTimeout(t); t = setTimeout(() => setPageHud(false), 1100) }
+    el.addEventListener('scroll', onScroll, { passive: true })
+    return () => { el.removeEventListener('scroll', onScroll); clearTimeout(t); setPageHud(false) }
+  }, [isMobile, appView, activeId])
+
+  // Page layout on a phone: shrink the real-size page so its full width fits the screen (pinch zoom works on top of this)
+  const pageWidthPx = active?.orientation === 'landscape' ? 1123 : 794
+  useEffect(() => {
+    if (!wordLayout || appView !== 'editor') return undefined
+    const el = canvasRef.current
+    if (!el) return undefined
+    const fit = () => setFitScale(Math.min(1, Math.max(0.2, (el.clientWidth - 16) / pageWidthPx)))
+    const ro = new ResizeObserver(fit)
+    ro.observe(el)
+    return () => ro.disconnect()
+  }, [wordLayout, appView, activeId, pageWidthPx])
+
+  useEffect(() => { zoomRef.current = zoom }, [zoom])
+
+  // Backspace at the edge of a page. Phone keyboards often send no usable keydown (key "Unidentified"),
+  // so this listens for the native beforeinput event, which every keyboard produces.
+  useEffect(() => {
+    const ctx = { pageRefs, stateRef, setFiles, setActivePageIndex, setSaveState }
+    const onBeforeInput = (e) => { if (e.inputType === 'deleteContentBackward') backspaceAtPageEdge(e, ctx) }
+    document.addEventListener('beforeinput', onBeforeInput, true)
+    return () => document.removeEventListener('beforeinput', onBeforeInput, true)
+  }, [])
+  useEffect(() => {
+    const el = canvasRef.current
+    if (appView !== 'editor' || !el || pagesActive) return undefined
+    let startDist = 0
+    let startZoom = 100
+    const dist = (t) => Math.hypot(t[0].clientX - t[1].clientX, t[0].clientY - t[1].clientY)
+    const onStart = (e) => {
+      if (e.touches.length === 2) { startDist = dist(e.touches); startZoom = zoomRef.current } else startDist = 0
+    }
+    const onMove = (e) => {
+      if (e.touches.length !== 2 || !startDist) return
+      e.preventDefault()
+      changeZoom(startZoom * (dist(e.touches) / startDist))
+    }
+    const onEnd = (e) => { if (e.touches.length < 2) startDist = 0 }
+    const onWheel = (e) => {
+      if (!(e.ctrlKey || e.metaKey)) return
+      e.preventDefault()
+      changeZoom(z => z + (e.deltaY < 0 ? 10 : -10))
+    }
+    el.addEventListener('touchstart', onStart, { passive: true })
+    el.addEventListener('touchmove', onMove, { passive: false })
+    el.addEventListener('touchend', onEnd, { passive: true })
+    el.addEventListener('touchcancel', onEnd, { passive: true })
+    el.addEventListener('wheel', onWheel, { passive: false })
+    return () => {
+      el.removeEventListener('touchstart', onStart)
+      el.removeEventListener('touchmove', onMove)
+      el.removeEventListener('touchend', onEnd)
+      el.removeEventListener('touchcancel', onEnd)
+      el.removeEventListener('wheel', onWheel)
+    }
+  }, [appView, activeId, pagesActive, changeZoom])
+
+  const cycleTheme = () => setTheme(t => NEXT_THEME[t])
+
+
+  // ---- in-app dialogs (window.prompt / confirm don't work in Electron or sandboxed webviews) ----
+  const closeDialog = (result) => {
+    const resolve = dialogResolve.current
+    dialogResolve.current = null
+    setDialog(null)
+    resolve?.(result)
+  }
+  const openDialog = (cfg) => new Promise((resolve) => {
+    dialogResolve.current?.(null)
+    dialogResolve.current = resolve
+    setDialog({ ...cfg, values: (cfg.fields || []).map(f => f.defaultValue ?? '') })
+  })
+  // resolves to an array of field values, or null if cancelled
+  const askFields = (title, fields, opts = {}) => openDialog({ kind: 'form', title, fields, ...opts })
+  // resolves to a string, or null if cancelled
+  const askText = async (title, defaultValue = '', opts = {}) => {
+    const r = await askFields(title, [{ label: opts.label || title, defaultValue, placeholder: opts.placeholder, multiline: opts.multiline }], opts)
+    return r ? r[0] : null
+  }
+  // resolves to true / false
+  const askConfirm = (title, message, opts = {}) => openDialog({ kind: 'confirm', title, message, ...opts })
+
+  // keep the text selection across a dialog so inserts land where the cursor was
+  const rememberSelection = () => {
+    const sel = window.getSelection()
+    const ed = getEditor()
+    savedRange.current = (sel && sel.rangeCount > 0 && ed && ed.contains(sel.anchorNode)) ? sel.getRangeAt(0).cloneRange() : null
+  }
+  const restoreSelection = () => {
+    getEditor()?.focus()
+    const r = savedRange.current
+    if (r) {
+      const sel = window.getSelection()
+      sel.removeAllRanges()
+      sel.addRange(r)
+    }
+  }
+
+  const exec = (command, value = null) => {
+    getEditor()?.focus()
+    document.execCommand(command, false, value)
+    persistContent()
+    if (command !== 'undo' && command !== 'redo') undoArmedRef.current = true
+    readFmtRef.current()
+  }
+
+  const stepFontSize = (dir) => {
+    const current = document.queryCommandValue('fontSize') || '3'
+    const idx = SIZES.findIndex(s => s.value === current)
+    const nextIdx = Math.min(SIZES.length - 1, Math.max(0, (idx === -1 ? 2 : idx) + dir))
+    exec('fontSize', SIZES[nextIdx].value)
+  }
+
+  const changeCase = () => {
+    const sel = window.getSelection()
+    if (!sel || sel.rangeCount === 0 || sel.isCollapsed) { setToast('Select some text first'); return }
+    const text = sel.toString()
+    let next
+    if (text === text.toUpperCase()) next = text.toLowerCase()
+    else if (text === text.toLowerCase()) next = text.toUpperCase()
+    else next = text.replace(/\w\S*/g, w => w[0].toUpperCase() + w.slice(1).toLowerCase())
+    exec('insertText', next)
+  }
+
+  const applyStyle = (preset) => {
+    exec('formatBlock', preset.block)
+    setToast(`Applied "${preset.label}"`)
+  }
+
+  const insertDate = () => exec('insertText', new Date().toLocaleDateString(undefined, { weekday: 'long', month: 'long', day: 'numeric', year: 'numeric' }))
+  const insertDivider = () => { exec('insertHorizontalRule'); setToast('Divider added') }
+
+  const insertComment = async () => {
+    const sel = window.getSelection()
+    if (!sel || sel.rangeCount === 0 || sel.isCollapsed) { setToast('Select some text to comment on'); return }
+    const selectedText = sel.toString()
+    rememberSelection()
+    const note = await askText('Add a comment', '', { placeholder: 'Your comment', multiline: true, confirmLabel: 'Add comment' })
+    if (!note || !note.trim()) return
+    restoreSelection()
+    document.execCommand('insertHTML', false, `<mark class="doc-comment" title="${escapeHtml(note.trim())}">${escapeHtml(selectedText)}</mark>`)
+    persistContent()
+  }
+
+  const insertTable = async () => {
+    rememberSelection()
+    const r = await askFields('Insert table', [
+      { label: 'Columns (1–12)', defaultValue: '3', inputMode: 'numeric' },
+      { label: 'Rows (1–50)', defaultValue: '3', inputMode: 'numeric' },
+    ], { confirmLabel: 'Insert' })
+    if (!r) return
+    const cols = parseInt(r[0], 10), rows = parseInt(r[1], 10)
+    if (!cols || !rows) { setToast('Enter whole numbers for columns and rows'); return }
+    const c = Math.max(1, Math.min(12, cols)), n = Math.max(1, Math.min(50, rows))
+    let rowsHtml = ''
+    for (let i = 0; i < n; i++) {
+      rowsHtml += '<tr>' + Array.from({ length: c }).map(() => '<td>&nbsp;</td>').join('') + '</tr>'
+    }
+    restoreSelection()
+    exec('insertHTML', `<table class="doc-table"><tbody>${rowsHtml}</tbody></table><p><br></p>`)
+  }
+
+  const insertLink = async () => {
+    const sel = window.getSelection()
+    const hasSelection = !!(sel && sel.rangeCount > 0 && !sel.isCollapsed)
+    rememberSelection()
+    const fields = [{ label: 'Link URL', defaultValue: 'https://', inputMode: 'url' }]
+    if (!hasSelection) fields.push({ label: 'Link text (optional)', placeholder: 'Same as the URL' })
+    const r = await askFields('Insert link', fields, { confirmLabel: 'Insert' })
+    if (!r) return
+    const url = r[0].trim()
+    if (!url || url === 'https://') return
+    restoreSelection()
+    if (hasSelection) {
+      document.execCommand('createLink', false, url)
+    } else {
+      const label = (r[1] || '').trim() || url
+      document.execCommand('insertHTML', false, `<a href="${escapeHtml(url)}" target="_blank" rel="noopener noreferrer">${escapeHtml(label)}</a>`)
+    }
+    persistContent()
+  }
+
+  const insertSymbol = (sym) => exec('insertText', sym)
+  const insertPageNumber = () => exec('insertText', `Page ${activePageIndex + 1}`)
+
+  const insertTOC = () => {
+    if (!active) return
+    const entries = []
+    pagesOf(active).forEach((_, pageIdx) => {
+      const el = pageRefs.current[pageIdx]
+      if (!el) return
+      el.querySelectorAll('h1, h2, h3').forEach((h, i) => {
+        if (!h.id) h.id = `heading-${pageIdx}-${i}-${Math.random().toString(36).slice(2, 8)}`
+        entries.push({ id: h.id, text: h.textContent, level: h.tagName })
+      })
+    })
+    if (!entries.length) { setToast('Add some Heading 1/2/3 text first, then insert a TOC'); return }
+    const tocHtml = '<div class="doc-toc"><p><strong>Table of Contents</strong></p>' +
+      entries.map(e => `<p class="toc-${e.level.toLowerCase()}"><a href="#${e.id}">${escapeHtml(e.text)}</a></p>`).join('') +
+      '</div><p><br></p>'
+    getEditor()?.focus()
+    document.execCommand('insertHTML', false, tocHtml)
+    persistContent()
+    setToast('Table of contents inserted')
+  }
+
+  const insertFootnote = async () => {
+    rememberSelection()
+    const noteText = await askText('Insert footnote', '', { placeholder: 'Footnote text', multiline: true, confirmLabel: 'Add footnote' })
+    if (!noteText || !noteText.trim()) return
+    const el = getEditor()
+    if (!el) return
+    restoreSelection()
+    const num = el.querySelectorAll('.footnote-ref').length + 1
+    el.focus()
+    document.execCommand('insertHTML', false, `<sup class="footnote-ref">${num}</sup>`)
+    el.insertAdjacentHTML('beforeend', `<p class="footnote-text"><sup>${num}</sup> ${escapeHtml(noteText)}</p>`)
+    persistContent()
+    setToast('Footnote added')
+  }
+
+  const insertMergeField = async () => {
+    rememberSelection()
+    const field = await askText('Insert merge field', '', { placeholder: 'e.g. Name', confirmLabel: 'Insert' })
+    if (!field || !field.trim()) return
+    restoreSelection()
+    exec('insertText', `«${field.trim()}»`)
+  }
+
+  const finishMerge = async () => {
+    if (!active) return
+    const html = allHtml(active)
+    const fields = Array.from(new Set((html.match(/«([^»]+)»/g) || []).map(s => s.slice(1, -1))))
+    if (!fields.length) { setToast('Insert merge fields first (Mailings → Insert Merge Field)'); return }
+    const raw = await askText('Finish & merge', '', { label: `One recipient per line. Values comma-separated, in this order: ${fields.join(', ')}`, multiline: true, confirmLabel: 'Create documents' })
+    if (!raw) return
+    const rows = raw.split('\n').map(r => r.trim()).filter(Boolean)
+    if (!rows.length) return
+    const folder = active.folder
+    const merged = rows.map((row, i) => {
+      const values = row.split(',').map(v => v.trim())
+      let content = html
+      fields.forEach((f, fi) => {
+        const re = new RegExp(`«${f}»`, 'g')
+        content = content.replace(re, escapeHtml(values[fi] || ''))
+      })
+      return { ...makeFile({ name: `${active.name || 'Untitled'} — ${values[0] || i + 1}`, folder }), content, pages: [makePage(content)] }
+    })
+    setFiles(prev => [...merged, ...prev])
+    setToast(`Created ${merged.length} merged document${merged.length === 1 ? '' : 's'}`)
+  }
+
+
+
+  // ---- Find & Replace (Ctrl+F / Ctrl+H) ----
+  const canEditText = () => !(active?.locked || readingView)
+  const replaceCurrent = () => {
+    if (!canEditText()) { setToast('This entry is read-only'); return }
+    const m = matchesRef.current[Math.min(findIdx, matchesRef.current.length - 1)]
+    if (!m) return
+    m.node.nodeValue = m.node.nodeValue.slice(0, m.start) + replaceText + m.node.nodeValue.slice(m.end)
+    persistContent()
+  }
+  const replaceAll = () => {
+    if (!canEditText()) { setToast('This entry is read-only'); return }
+    const list = matchesRef.current
+    if (!list.length) return
+    for (let i = list.length - 1; i >= 0; i--) { // back to front so earlier offsets in the same text stay valid
+      const m = list[i]
+      m.node.nodeValue = m.node.nodeValue.slice(0, m.start) + replaceText + m.node.nodeValue.slice(m.end)
+    }
+    persistContent()
+    setToast(`Replaced ${list.length} ${list.length === 1 ? 'match' : 'matches'}`)
+  }
+
+  // ---- clipboard ----
+  const pasteFromClipboard = async () => {
+    getEditor()?.focus()
+    try {
+      if (navigator.clipboard?.read) {
+        const items = await navigator.clipboard.read()
+        for (const item of items) {
+          if (item.types.includes('text/html')) {
+            const html = await (await item.getType('text/html')).text()
+            document.execCommand('insertHTML', false, sanitizeHtml(html))
+            persistContent()
+            return
+          }
+        }
+      }
+      const text = await navigator.clipboard.readText()
+      document.execCommand('insertText', false, text)
+      persistContent()
+    } catch {
+      setToast('Your browser blocked clipboard access. Press Ctrl+V (or long-press and Paste) instead.')
+    }
+  }
+
+  // ---- pictures ----
+  const insertPicture = () => { rememberSelection(); imageInputRef.current?.click() }
+  const handlePicture = async (e) => {
+    const file = e.target.files?.[0]
+    e.target.value = ''
+    if (!file) return
+    if (!file.type.startsWith('image/')) { setToast('Please choose an image file'); return }
+    try {
+      const url = await downscaleImage(file)
+      restoreSelection()
+      exec('insertImage', url)
+    } catch {
+      setToast("Couldn't insert that picture")
+    }
+  }
+
+  // ---- Word keyboard shortcuts inside the page ----
+  const handleEditorKeyDown = (e) => {
+    const mod = e.ctrlKey || e.metaKey
+    if (e.key === 'Backspace' && !mod && !e.altKey && !e.shiftKey && backspaceAtPageEdge(e, { pageRefs, stateRef, setFiles, setActivePageIndex, setSaveState })) return
+    if (e.key === 'Tab' && !mod) {
+      e.preventDefault()
+      const inList = document.queryCommandState('insertUnorderedList') || document.queryCommandState('insertOrderedList')
+      if (inList) exec(e.shiftKey ? 'outdent' : 'indent')
+      else if (e.shiftKey) exec('outdent')
+      else exec('insertText', '\u00a0\u00a0\u00a0\u00a0')
+      return
+    }
+    if (!mod) return
+    const key = e.key.toLowerCase()
+    if (e.altKey) {
+      const styles = { Digit0: 'p', Digit1: 'h1', Digit2: 'h2', Digit3: 'h3' }
+      if (styles[e.code]) { e.preventDefault(); exec('formatBlock', styles[e.code]) }
+      return
+    }
+    if (e.shiftKey) {
+      if (key === 'l') { e.preventDefault(); exec('insertUnorderedList') }
+      else if (e.code === 'Period') { e.preventDefault(); stepFontSize(1) }
+      else if (e.code === 'Comma') { e.preventDefault(); stepFontSize(-1) }
+      else if (e.code === 'Equal') { e.preventDefault(); exec('superscript') }
+      return
+    }
+    if (key === 'e') { e.preventDefault(); exec('justifyCenter') }
+    else if (key === 'l') { e.preventDefault(); exec('justifyLeft') }
+    else if (key === 'r') { e.preventDefault(); exec('justifyRight') }
+    else if (key === 'j') { e.preventDefault(); exec('justifyFull') }
+    else if (key === 'k') { e.preventDefault(); insertLink() }
+    else if (key === 'y') { e.preventDefault(); exec('redo') }
+    else if (e.code === 'Equal') { e.preventDefault(); exec('subscript') }
+  }
+
+  const focusBodyStart = () => {
+    const el = pageRefs.current[0]
+    if (!el || !el.isContentEditable) return
+    el.focus()
+    const r = document.createRange()
+    r.setStart(el, 0)
+    r.collapse(true)
+    const sel = window.getSelection()
+    sel.removeAllRanges()
+    sel.addRange(r)
+  }
+
+  const showKeyboardShortcuts = () => askConfirm('Keyboard shortcuts', [
+    'Ctrl+S  Save',
+    'Ctrl+Z / Ctrl+Y  Undo / Redo',
+    'Ctrl+B / I / U  Bold / Italic / Underline',
+    'Ctrl+F / Ctrl+H  Find / Find and replace',
+    'Ctrl+E / L / R / J  Center / Left / Right / Justify',
+    'Ctrl+Shift+L  Bulleted list',
+    'Ctrl+Alt+1, 2, 3  Heading 1, 2, 3 (Ctrl+Alt+0 for normal text)',
+    'Ctrl+Shift+> / <  Bigger / smaller text',
+    'Ctrl+K  Insert link',
+    'Tab / Shift+Tab  Indent / outdent',
+    'Ctrl+P  Print',
+  ].join('\n'), { confirmLabel: 'Close', cancelLabel: null })
+  const showAbout = () => setToast('Writing Space — a local, private notebook. Nothing leaves this browser.')
+
+  const setAccentColor = (color) => setFiles(prev => prev.map(f => (f.id === activeId ? { ...f, accentColor: color } : f)))
+  const cyclePageBorder = () => setFiles(prev => prev.map(f => (f.id === activeId ? { ...f, pageBorder: f.pageBorder === 'none' ? 'solid' : f.pageBorder === 'solid' ? 'double' : 'none' } : f)))
+  const setWatermarkText = async () => {
+    const text = await askText('Watermark', active?.watermark || '', { label: 'Watermark text (leave blank to remove)', confirmLabel: 'Apply' })
+    if (text === null) return
+    setFiles(prev => prev.map(f => (f.id === activeId ? { ...f, watermark: text.trim() } : f)))
+  }
+  const setMargins = (m) => setFiles(prev => prev.map(f => (f.id === activeId ? { ...f, margins: m } : f)))
+  const toggleOrientation = () => setFiles(prev => prev.map(f => (f.id === activeId ? { ...f, orientation: f.orientation === 'landscape' ? 'portrait' : 'landscape' } : f)))
+  const setColumnCount = (n) => setFiles(prev => prev.map(f => (f.id === activeId ? { ...f, columns: n } : f)))
+  const setLineSpacing = (n) => setFiles(prev => prev.map(f => (f.id === activeId ? { ...f, lineSpacing: n } : f)))
+
+  const renameActive = (name) => setFiles(prev => prev.map(f => (f.id === activeId && f.name !== name ? { ...f, name, updatedAt: Date.now() } : f)))
+  const setActivePhoto = (photoId) => {
+    setFiles(prev => prev.map(f => (f.id === activeId ? { ...f, photo: photoId } : f)))
+    setPhotoPickerOpen(false)
+  }
+
+  const openFile = (id) => {
+    persistContent()
+    setActiveId(id)
+    setActivePageIndex(0)
+    setAppView('editor')
+    setRibbonTab('Home')
+  }
+  const zoomOut = () => changeZoom(z => z - 10)
+  const zoomIn = () => changeZoom(z => z + 10)
+
+  const addFile = () => {
+    persistContent()
+    const folder = isFolderView ? navFilter : (folders[0]?.id ?? DEFAULT_FOLDER)
+    const file = makeFile({ name: 'Untitled', folder })
+    setFiles(prev => [file, ...prev])
+    setActiveId(file.id)
+    setActivePageIndex(0)
+    setAppView('editor')
+    setRibbonTab('Home')
+    setSaveState('unsaved')
+  }
+
+  const addPage = () => {
+    if (!active) return
+    if (active.locked) { setToast('Unlock this document to add a page'); return }
+    const page = makePage()
+    setFiles(prev => prev.map(f => {
+      if (f.id !== activeId) return f
+      const pages = [...collectPagesFromDom(f), page]
+      return { ...f, pages, content: pages.map(p => p.content).join(''), updatedAt: Date.now() }
+    }))
+    const nextIndex = activePages.length
+    setActivePageIndex(nextIndex)
+    setSaveState('unsaved')
+    setToast(`Page ${nextIndex + 1} added`)
+    requestAnimationFrame(() => {
+      requestAnimationFrame(() => {
+        const el = pageRefs.current[nextIndex]
+        el?.scrollIntoView({ behavior: 'smooth', block: 'center' })
+        el?.focus()
+      })
+    })
+  }
+
+  const removePage = (index) => {
+    if (activePages.length <= 1) { setToast('A document needs at least one page'); return }
+    if (active?.locked) return
+    const newLength = activePages.length - 1
+    setFiles(prev => prev.map(f => {
+      if (f.id !== activeId) return f
+      const pages = collectPagesFromDom(f).filter((_, i) => i !== index)
+      return { ...f, pages, content: pages.map(p => p.content).join(''), updatedAt: Date.now() }
+    }))
+    setActivePageIndex(prev => {
+      const next = index < prev ? prev - 1 : prev
+      return Math.max(0, Math.min(next, newLength - 1))
+    })
+    setSaveState('unsaved')
+  }
+
+  // asks first: removing a page throws its text away and can't be undone with Ctrl+Z
+  const deletePage = async (index) => {
+    if (!active || active.locked) return
+    if (activePages.length <= 1) { setToast('A document needs at least one page'); return }
+    const preview = snippetOf(activePages[index]?.content || '').slice(0, 70)
+    const ok = await askConfirm(
+      `Delete page ${index + 1}?`,
+      preview
+        ? `This page starts with \u201c${preview}${preview.length >= 70 ? '\u2026' : ''}\u201d. It will be removed from the entry.`
+        : 'This page is empty and will be removed from the entry.',
+      { danger: true, confirmLabel: 'Delete page' },
+    )
+    if (ok) {
+      removePage(index)
+      setToast(`Page ${index + 1} deleted`)
+    }
+  }
+
+  // ---- phone: swipe a row left to delete, right to favourite ----
+  const SWIPE_W = 92
+  // the action behind a row is only shown while that row is being dragged or held open
+  const releaseDir = (el) => {
+    const w = el.parentElement
+    setTimeout(() => { if (w && openSwipeRef.current?.el !== el && swipeRef.current?.el !== el) delete w.dataset.dir }, 280)
+  }
+  const closeSwipe = () => {
+    const o = openSwipeRef.current
+    if (o) { o.el.style.translate = ''; openSwipeRef.current = null; releaseDir(o.el) }
+  }
+  // slide the card right off the row, close the gap it leaves, then move it to Trash (with Undo)
+  const swipeDelete = async (f, el) => {
+    const wrap = el?.parentElement
+    if (!wrap || el.dataset.deleting) return
+    el.dataset.deleting = '1'
+    openSwipeRef.current = null
+    wrap.dataset.dir = 'left'
+    wrap.dataset.armed = '1'
+    el.style.transition = ''
+    el.style.translate = `${-wrap.offsetWidth - 12}px 0`
+    await new Promise(done => setTimeout(done, 230))
+    if (isTrashView) {
+      const ok = await askConfirm('Delete forever?', `\u201c${f.name || 'Untitled'}\u201d will be permanently deleted. This can\u2019t be undone.`, { danger: true, confirmLabel: 'Delete forever' })
+      if (!ok) {
+        delete el.dataset.deleting
+        delete wrap.dataset.armed
+        el.style.translate = ''
+        releaseDir(el)
+        return
+      }
+    }
+    const gap = parseFloat(getComputedStyle(wrap.parentElement).rowGap) || 0
+    const collapse = wrap.animate?.(
+      [{ height: `${wrap.offsetHeight}px`, opacity: 1 }, { height: '0px', opacity: 0, marginTop: `${-gap}px` }],
+      { duration: 200, easing: 'ease-in-out', fill: 'forwards' },
+    )
+    await collapse?.finished.catch(() => {})
+    deleteFile(f.id)
+    if (isTrashView) setToast('Deleted forever')
+    else { setToast(''); setUndo({ id: f.id, name: f.name || 'Untitled' }) }
+  }
+  // slide the card all the way across, flip the star, then glide back into place
+  const swipeStar = async (f, el) => {
+    const wrap = el?.parentElement
+    if (!wrap || el.dataset.deleting) return
+    el.dataset.deleting = '1' // marks the row busy so it ignores touches meanwhile
+    openSwipeRef.current = null
+    wrap.dataset.dir = 'right'
+    wrap.dataset.armed = '1'
+    el.style.transition = ''
+    el.style.translate = `${wrap.offsetWidth + 12}px 0`
+    await new Promise(done => setTimeout(done, 230))
+    try { navigator.vibrate?.(18) } catch { /* not supported */ }
+    toggleFavorite(f.id)
+    setToast(f.favorite ? 'Removed from favorites' : 'Added to favorites')
+    await new Promise(done => setTimeout(done, 220)) // a moment to see it land
+    el.style.translate = ''
+    delete wrap.dataset.armed
+    await new Promise(done => setTimeout(done, 280))
+    delete el.dataset.deleting
+    releaseDir(el)
+  }
+  const onSwipeStart = (e, id) => {
+    if (selectionMode || e.touches.length !== 1 || e.currentTarget.dataset.deleting) return
+    if (openSwipeRef.current && openSwipeRef.current.id !== id) closeSwipe()
+    const t = e.touches[0]
+    const base = openSwipeRef.current?.id === id ? openSwipeRef.current.dx : 0
+    swipeRef.current = { id, el: e.currentTarget, x: t.clientX, y: t.clientY, base, dx: base, active: false }
+  }
+  const onSwipeMove = (e) => {
+    const sw = swipeRef.current
+    if (!sw) return
+    const t = e.touches[0]
+    const dx = t.clientX - sw.x
+    const dy = t.clientY - sw.y
+    if (!sw.active) {
+      if (Math.abs(dy) > 10 && Math.abs(dy) > Math.abs(dx)) { swipeRef.current = null; return } // vertical scroll wins
+      if (Math.abs(dx) < 10) return
+      sw.active = true
+      sw.el.style.transition = 'none'
+    }
+    const width = sw.el.offsetWidth
+    sw.dx = Math.max(-width, Math.min(isTrashView ? 0 : width, sw.base + dx))
+    // past halfway, letting go deletes (left) or stars (right): say so, with a small buzz
+    const wrap = sw.el.parentElement
+    const armed = sw.dx <= -width / 2 || sw.dx >= width / 2
+    if (wrap && armed !== !!wrap.dataset.armed) {
+      if (armed) { wrap.dataset.armed = '1'; try { navigator.vibrate?.(12) } catch { /* not supported */ } }
+      else delete wrap.dataset.armed
+    }
+    sw.el.style.translate = `${sw.dx}px 0`
+    if (sw.dx !== 0 && sw.el.parentElement) sw.el.parentElement.dataset.dir = sw.dx < 0 ? 'left' : 'right'
+  }
+  const onSwipeEnd = (f) => {
+    const sw = swipeRef.current
+    swipeRef.current = null
+    if (!sw || !sw.active) return
+    lastSwipeAt.current = nowMs()
+    sw.el.style.transition = ''
+    if (sw.dx <= -sw.el.offsetWidth / 2) { swipeDelete(f, sw.el); return }
+    if (sw.dx >= sw.el.offsetWidth / 2 && !isTrashView) { swipeStar(f, sw.el); return }
+    if (sw.dx < -SWIPE_W / 2) { sw.el.style.translate = `${-SWIPE_W}px 0`; openSwipeRef.current = { id: sw.id, el: sw.el, dx: -SWIPE_W }; return }
+    if (sw.dx > SWIPE_W / 2 && !isTrashView) { sw.el.style.translate = `${SWIPE_W}px 0`; openSwipeRef.current = { id: sw.id, el: sw.el, dx: SWIPE_W }; return }
+    sw.el.style.translate = ''
+    openSwipeRef.current = null
+    releaseDir(sw.el)
+  }
+
+  // Press and hold an entry to start selecting (then rename / move / lock / share / delete from the bar)
+  const cancelPress = () => {
+    if (pressRef.current) { clearTimeout(pressRef.current.timer); pressRef.current = null }
+  }
+  const startPress = (e, f) => {
+    if (selectionMode) return
+    cancelPress()
+    const pt = e.touches ? e.touches[0] : e
+    if (!pt) return
+    pressRef.current = {
+      x: pt.clientX, y: pt.clientY,
+      timer: setTimeout(() => {
+        pressRef.current = null
+        swipeRef.current = null
+        closeSwipe()
+        lastLongPress.current = Date.now()
+        try { navigator.vibrate?.(15) } catch { /* not supported */ }
+        setSelectionMode(true)
+        setSelectedIds(new Set([f.id]))
+      }, 450),
+    }
+  }
+  const movePress = (e) => {
+    const p = pressRef.current
+    if (!p) return
+    const pt = e.touches ? e.touches[0] : e
+    if (Math.abs(pt.clientX - p.x) > 8 || Math.abs(pt.clientY - p.y) > 8) cancelPress()
+  }
+
+  const deleteFile = (id) => {
+    if (isTrashView) {
+      setFiles(prev => {
+        const next = prev.filter(f => f.id !== id)
+        const remaining = next.length ? next : [makeFile({ name: 'Untitled' })]
+        if (id === activeId) setActiveId(remaining[0].id)
+        return remaining
+      })
+      return
+    }
+    setFiles(prev => prev.map(f => (f.id === id ? { ...f, trashed: true, trashedAt: Date.now() } : f)))
+  }
+
+  const restoreFile = (id) => setFiles(prev => prev.map(f => (f.id === id ? { ...f, trashed: false, trashedAt: null } : f)))
+  const toggleFavorite = (id) => setFiles(prev => prev.map(f => (f.id === id ? { ...f, favorite: !f.favorite } : f)))
+
+  const toggleSelect = (id) => {
+    setSelectedIds(prev => {
+      const next = new Set(prev)
+      if (next.has(id)) next.delete(id); else next.add(id)
+      return next
+    })
+  }
+
+  const deleteSelected = () => {
+    if (isTrashView) {
+      setFiles(prev => {
+        const next = prev.filter(f => !selectedIds.has(f.id))
+        return next.length ? next : [makeFile({ name: 'Untitled' })]
+      })
+    } else {
+      setFiles(prev => prev.map(f => (selectedIds.has(f.id) ? { ...f, trashed: true, trashedAt: Date.now() } : f)))
+    }
+    setSelectedIds(new Set())
+    setSelectionMode(false)
+  }
+
+  const restoreSelected = () => {
+    setFiles(prev => prev.map(f => (selectedIds.has(f.id) ? { ...f, trashed: false, trashedAt: null } : f)))
+    setSelectedIds(new Set())
+    setSelectionMode(false)
+  }
+
+  const toggleSelectAllVisible = (visible) => {
+    setSelectedIds(prev => {
+      const allSelected = visible.length > 0 && visible.every(f => prev.has(f.id))
+      const next = new Set(prev)
+      if (allSelected) visible.forEach(f => next.delete(f.id))
+      else visible.forEach(f => next.add(f.id))
+      return next
+    })
+  }
+
+  const moveSelectedToNewFolder = async () => {
+    const name = await askText('New folder', '', { label: 'Folder name', placeholder: 'e.g. Travel', confirmLabel: 'Create & move' })
+    if (!name || !name.trim()) return
+    const id = `folder-${uid()}`
+    setFolders(prev => [...prev, { id, name: name.trim(), color: colorForIndex(prev.length) }])
+    setFiles(prev => prev.map(f => (selectedIds.has(f.id) ? { ...f, folder: id } : f)))
+    setToast(`Moved ${selectedIds.size} ${selectedIds.size === 1 ? 'entry' : 'entries'} to "${name.trim()}"`)
+    setSelectionMoveOpen(false)
+    setSelectedIds(new Set())
+    setSelectionMode(false)
+  }
+  const moveSelectedToFolder = (folderId) => {
+    setFiles(prev => prev.map(f => (selectedIds.has(f.id) ? { ...f, folder: folderId } : f)))
+    const folder = folders.find(fl => fl.id === folderId)
+    setToast(`Moved ${selectedIds.size} ${selectedIds.size === 1 ? 'entry' : 'entries'} to "${folder?.name ?? 'folder'}"`)
+    setSelectionMoveOpen(false)
+    setSelectedIds(new Set())
+    setSelectionMode(false)
+  }
+
+  const lockSelected = () => {
+    const targets = files.filter(f => selectedIds.has(f.id))
+    const allLocked = targets.length > 0 && targets.every(f => f.locked)
+    setFiles(prev => prev.map(f => (selectedIds.has(f.id) ? { ...f, locked: !allLocked } : f)))
+    setToast(allLocked ? 'Unlocked' : 'Locked')
+  }
+
+  const shareSelected = async () => {
+    const targets = files.filter(f => selectedIds.has(f.id))
+    const text = targets
+      .map(f => `${f.name || 'Untitled'}\n${f.content.replace(/<[^>]+>/g, ' ').replace(/&nbsp;/g, ' ').replace(/\s+/g, ' ').trim()}`)
+      .join('\n\n---\n\n')
+    if (isNative) {
+      shareText(`${targets.length} notes`, text).catch(() => setToast('Could not share these notes'))
+    } else if (navigator.share) {
+      try { await navigator.share({ title: `${targets.length} notes`, text }) } catch { /* cancelled */ }
+    } else {
+      try { await navigator.clipboard.writeText(text); setToast('Copied notes to clipboard') }
+      catch { setToast('Could not share these notes') }
+    }
+  }
+
+  const addFolder = async () => {
+    const name = await askText('New folder', '', { label: 'Folder name', placeholder: 'e.g. Travel', confirmLabel: 'Create' })
+    if (!name || !name.trim()) return false
+    const id = `folder-${uid()}`
+    setFolders(prev => [...prev, { id, name: name.trim(), color: colorForIndex(prev.length) }])
+    setNavFilter(id)
+    return true
+  }
+
+  const startRenameFolder = (folder) => { setEditingFolderId(folder.id); setEditingFolderName(folder.name) }
+  const commitRenameFolder = () => {
+    const name = editingFolderName.trim()
+    if (name) setFolders(prev => prev.map(f => (f.id === editingFolderId ? { ...f, name } : f)))
+    setEditingFolderId(null)
+    setEditingFolderName('')
+  }
+
+  const deleteFolder = async (folder) => {
+    if (folders.length <= 1) return
+    const count = files.filter(f => f.folder === folder.id && !f.trashed).length
+    const fallbackName = folders[0].id === folder.id ? folders[1].name : folders[0].name
+    const ok = await askConfirm(
+      `Delete "${folder.name}"?`,
+      count ? `${count} note${count === 1 ? '' : 's'} inside will move to "${fallbackName}".` : 'This folder is empty.',
+      { confirmLabel: 'Delete', danger: true }
+    )
+    if (!ok) return
+    const remaining = folders.filter(f => f.id !== folder.id)
+    const fallback = remaining[0].id
+    setFiles(prev => prev.map(f => (f.folder === folder.id ? { ...f, folder: fallback } : f)))
+    setFolders(remaining)
+    if (navFilter === folder.id) setNavFilter(NAV.ALL)
+  }
+
+  const emptyTrash = () => {
+    setFiles(prev => {
+      const next = prev.filter(f => !f.trashed)
+      return next.length ? next : [makeFile({ name: 'Untitled' })]
+    })
+    setSelectedIds(new Set())
+  }
+
+  const renameFilePrompt = async (file) => {
+    const name = await askText('Rename note', file.name, { label: 'Name', confirmLabel: 'Rename' })
+    if (name === null) return
+    const trimmed = name.trim()
+    if (!trimmed) return
+    setFiles(prev => prev.map(f => (f.id === file.id && f.name !== trimmed ? { ...f, name: trimmed, updatedAt: Date.now() } : f)))
+  }
+
+  // old route: opens the print screen (still used for Print, and as a back-up if a PDF can't be made)
+  const printFile = (file) => {
+    const html = (
+      `<!doctype html><html><head><title>${escapeHtml(file.name || 'Untitled')}</title>` +
+      `<style>body{font-family:Georgia,serif;max-width:760px;margin:48px auto;line-height:1.7;color:#1f1f1f;padding:0 24px;}` +
+      `h1{font-size:28px;margin-bottom:24px;}</style></head><body>` +
+      `<h1>${escapeHtml(file.name || 'Untitled')}</h1>${file.content || '<p></p>'}</body></html>`
+    )
+    if (isNative) {
+      printHtml(file.name || 'Untitled', html).catch(() => setToast("Couldn't open the print screen"))
+      return
+    }
+    const w = window.open('', '_blank')
+    if (!w) { setToast('Allow pop-ups to save as PDF'); return }
+    w.document.write(html)
+    w.document.close()
+    w.focus()
+    setTimeout(() => w.print(), 300)
+  }
+
+  // Save as PDF: makes the file and saves it straight away, no print screen in between
+  const exportFileAsPdf = async (file) => {
+    const name = file.name || 'Untitled'
+    setToast('Making your PDF\u2026')
+    try {
+      const content = Array.isArray(file.pages) && file.pages.length
+        ? file.pages.map(pg => pg.content || '<p>&nbsp;</p>').join('<div style="page-break-before:always"></div>')
+        : (file.content || '<p></p>')
+      const blob = await htmlToPdf(name, content)
+      const filename = `${name.replace(/[\\/:*?"<>|#%]+/g, '-')}.pdf`
+      if (isNative) {
+        const r = await savePdf(filename, await blobToBase64(blob))
+        setToast(r.saved ? `Saved to ${r.where}` : 'PDF ready')
+      } else {
+        const url = URL.createObjectURL(blob)
+        const a = document.createElement('a')
+        a.href = url
+        a.download = filename
+        document.body.appendChild(a)
+        a.click()
+        a.remove()
+        setTimeout(() => URL.revokeObjectURL(url), 10000)
+        setToast(`Saved ${filename}`)
+      }
+    } catch {
+      setToast("Couldn't make the PDF - opening the print screen instead")
+      printFile(file)
+    }
+  }
+  // Save as Word: builds a real .docx (headings, lists, tables, pictures, colours...) and saves it straight away
+  const exportFileAsDocx = async (file, pages) => {
+    const name = file.name || 'Untitled'
+    setToast('Making your Word file\u2026')
+    try {
+      const html = pages || (Array.isArray(file.pages) && file.pages.length ? file.pages.map(pg => pg.content) : [file.content || ''])
+      const { htmlToDocxBlob } = await import('./docx-export.js')
+      const blob = await htmlToDocxBlob(name, html, { orientation: file.orientation, font, author: profileName })
+      const filename = `${name.replace(/[\\/:*?"<>|#%]+/g, '-')}.docx`
+      if (isNative) {
+        const r = await savePdf(filename, await blobToBase64(blob)) // saves any file, despite the name
+        setToast(r.saved ? `Saved to ${r.where}` : 'Word file ready')
+      } else {
+        const url = URL.createObjectURL(blob)
+        const a = document.createElement('a')
+        a.href = url
+        a.download = filename
+        document.body.appendChild(a)
+        a.click()
+        a.remove()
+        setTimeout(() => URL.revokeObjectURL(url), 10000)
+        setToast(`Saved ${filename}`)
+      }
+    } catch {
+      setToast("Couldn't make a .docx - saving a simpler Word file instead")
+      const body = (pages || pagesOf(file).map(pg => pg.content)).join('<br clear="all" style="page-break-before:always">')
+      downloadAsWord(name, file.name, body)?.catch(() => setToast("Couldn't export that file"))
+    }
+  }
+  const printDocument = () => {
+    if (!isNative) { window.print(); return }
+    persistContent()
+    const content = pagesOf(active).map(p => p.content || '<p>&nbsp;</p>').join('<div style="page-break-before:always"></div>')
+    printFile({ name: active.name, content })
+  }
+  const exportPdf = () => {
+    persistContent()
+    const content = pagesOf(active).map(p => p.content || '<p>&nbsp;</p>').join('<div style="page-break-before:always"></div>')
+    exportFileAsPdf({ name: active.name, content })
+  }
+  const exportDocx = () => {
+    persistContent()
+    exportFileAsDocx(active, collectPagesFromDom(active).map(p => p.content))
+  }
+
+  const goHome = () => {
+    saveDocument()
+    if (mobileFind) closeFind() // the find bar only belongs to the editor
+    setAppView('home')
+    setRibbonTab('Home')
+    setMobileRibbon(false)
+    setMobileMore(false)
+    setRibbonPeek(false)
+  }
+  const pickTab = (tab) => {
+    setOpenMenu(null)
+    setRibbonTab(tab)
+    if (!ribbonCollapsed) return
+    if (isMobile) setRibbonCollapsed(false)
+    else setRibbonPeek(open => !(open && tab === ribbonTab))
+  }
+  const goToNav = (filter) => { setNavFilter(filter); setSelectionMode(false); setSelectedIds(new Set()) }
+
+  // Back steps, outermost first; the last one is closed by the next Back.
+  useLayoutEffect(() => {
+    const backLayers = []
+    if (appView === 'editor') {
+      backLayers.push(goHome)
+      if (readingView) backLayers.push(() => setReadingView(false))
+    } else {
+      if (isMobile && navFilter !== NAV.ALL) backLayers.push(() => goToNav(NAV.ALL))
+      if (isMobile && mobileSeg === 'folders') backLayers.push(() => { setMobileSeg('entries'); setFoldersEditing(false) })
+      if (selectionMode) backLayers.push(() => { setSelectionMode(false); setSelectedIds(new Set()); setSelectionMoveOpen(false) })
+    }
+    if (mobileFind) backLayers.push(closeFind)
+    if (mobileRibbon) backLayers.push(() => setMobileRibbon(false))
+    if (mobileMore) backLayers.push(() => setMobileMore(false))
+    if (ribbonPeek) backLayers.push(() => setRibbonPeek(false))
+    if (openMenu) backLayers.push(() => setOpenMenu(null))
+    if (kebabOpen) backLayers.push(() => setKebabOpen(false))
+    if (gearOpen) backLayers.push(() => setGearOpen(false))
+    if (profileMenuOpen) backLayers.push(() => setProfileMenuOpen(false))
+    if (photoPickerOpen) backLayers.push(() => setPhotoPickerOpen(false))
+    if (selectionMoveOpen) backLayers.push(() => setSelectionMoveOpen(false))
+    if (selectionMoreOpen) backLayers.push(() => setSelectionMoreOpen(false))
+    if (dialog) backLayers.push(() => closeDialog(dialog.kind === 'confirm' ? false : null))
+    backLayersRef.current = backLayers
+  })
+
+  // what the toolbar may do right now
+  const editable = !!active && !active.locked && !readingView
+  const canUndo = editable && !!fmt.undo
+  const canRedo = editable && !!fmt.redo
+  const hasSel = !!fmt.hasSel
+  const ribbonTabs = ['File', ...RIBBON_TABS]
+  const tabNow = ribbonTabs.includes(ribbonTab) ? ribbonTab : 'Home'
+  const onTabKeyDown = (e) => {
+    if (!['ArrowRight', 'ArrowLeft', 'Home', 'End'].includes(e.key)) return
+    e.preventDefault()
+    const i = ribbonTabs.indexOf(tabNow)
+    const n = e.key === 'Home' ? 0 : e.key === 'End' ? ribbonTabs.length - 1 : (i + (e.key === 'ArrowRight' ? 1 : -1) + ribbonTabs.length) % ribbonTabs.length
+    pickTab(ribbonTabs[n])
+    requestAnimationFrame(() => document.getElementById(`ribbon-tab-${ribbonTabs[n]}`)?.focus())
+  }
+  const toggleMenu = (id) => setOpenMenu(m => (m === id ? null : id))
+  const unlockEntry = () => setFiles(prev => prev.map(f => (f.id === activeId ? { ...f, locked: false } : f)))
+  const setOrientationTo = (o) => { if ((active.orientation === 'landscape' ? 'landscape' : 'portrait') !== o) toggleOrientation() }
+  // shown at the start of every editing tab while the entry can't be edited, instead of leaving the buttons silently dead
+  const lockNotice = !editable && active ? (
+    <div className="ribbon-notice" role="status">
+      <LockIcon size={15} />
+      <span>{active.locked ? 'This entry is locked, so editing is off.' : 'Reading view is on, so editing is off.'}</span>
+      <button className="ribbon-notice-btn" onClick={active.locked ? unlockEntry : () => setReadingView(false)}>{active.locked ? 'Unlock' : 'Back to editing'}</button>
+    </div>
+  ) : null
+  const keepSelection = (e) => { if (e.target.closest?.('button')) e.preventDefault() } // clicking a ribbon button must not drop the text selection
+  const copyOrCut = (cmd) => {
+    if (!window.getSelection()?.toString()) { setToast('Select some text first'); return }
+    let ok
+    try { ok = document.execCommand(cmd) } catch { ok = false }
+    if (cmd === 'cut') persistContent()
+    setToast(ok ? (cmd === 'cut' ? 'Cut' : 'Copied') : "Couldn't reach the clipboard. Use Ctrl+C / Ctrl+X instead.")
+  }
+
+  const downloadTxt = () => {
+    const text = pageRefs.current.map(el => el?.innerText ?? '').filter(Boolean).join('\n\n')
+    if (isNative) {
+      shareFile(`${active.name || 'Untitled'}.txt`, text).catch(() => setToast("Couldn't export that file"))
+      return
+    }
+    const blob = new Blob([text], { type: 'text/plain' })
+    const url = URL.createObjectURL(blob)
+    const a = document.createElement('a')
+    a.href = url
+    a.download = `${active.name || 'Untitled'}.txt`
+    a.click()
+    URL.revokeObjectURL(url)
+    setToast('Exported as a text file')
+  }
+
+  const triggerImport = () => importInputRef.current?.click()
+
+  const handleImport = async (e) => {
+    const file = e.target.files?.[0]
+    if (!file) return
+    const name = file.name.replace(/\.(txt|md|html|docx)$/i, '') || 'Untitled'
+    const folder = isFolderView ? navFilter : (folders[0]?.id ?? DEFAULT_FOLDER)
+    let content
+    try {
+      if (/\.docx$/i.test(file.name)) {
+        const buffer = await file.arrayBuffer()
+        const result = await mammoth.convertToHtml({ arrayBuffer: buffer })
+        content = sanitizeHtml(result.value)
+      } else if (/\.html$/i.test(file.name)) {
+        content = sanitizeHtml(await file.text())
+      } else {
+        const raw = await file.text()
+        content = raw.split(/\r?\n/).map(line => `<p>${escapeHtml(line)}</p>`).join('')
+      }
+    } catch {
+      setToast("Couldn't read that file")
+      e.target.value = ''
+      return
+    }
+    const imported = { ...makeFile({ name, folder, legacy: true }), content, pages: [makePage(content)] }
+    setFiles(prev => [imported, ...prev])
+    setActiveId(imported.id)
+    setAppView('editor')
+    setToast(`Imported "${name}"`)
+    e.target.value = ''
+  }
+
+  const cycleSort = () => setSortMode(m => (m === 'recent' ? 'name' : 'recent'))
+  const toggleSortDir = () => setSortDir(d => (d === 'desc' ? 'asc' : 'desc'))
+
+  const nonTrashed = files.filter(f => !f.trashed)
+  const allCount = nonTrashed.length
+  const favoritesCount = nonTrashed.filter(f => f.favorite).length
+  const folderCounts = Object.fromEntries(folders.map(f => [f.id, nonTrashed.filter(n => n.folder === f.id).length]))
+  const trashedCount = files.length - nonTrashed.length
+  const countLabel = (n) => `${n} ${n === 1 ? 'entry' : 'entries'}`
+
+  let visibleFiles
+  if (navFilter === NAV.TRASH) visibleFiles = files.filter(f => f.trashed)
+  else if (navFilter === NAV.FAVORITES) visibleFiles = nonTrashed.filter(f => f.favorite)
+  else if (navFilter === NAV.OLD) visibleFiles = nonTrashed.filter(f => f.legacy)
+  else if (isFolderView) visibleFiles = nonTrashed.filter(f => f.folder === navFilter)
+  else visibleFiles = nonTrashed
+
+  const terms = searchTerms(search)
+  const searching = terms.length > 0
+  // searching looks through every folder (like Samsung Notes), not just the chip that happens to be selected
+  const searchingAll = searching && navFilter !== NAV.TRASH && navFilter !== NAV.ALL
+  if (searching) {
+    if (navFilter !== NAV.TRASH) visibleFiles = nonTrashed
+    visibleFiles = visibleFiles.filter(f => fileMatches(f, terms))
+  }
+
+  visibleFiles = [...visibleFiles].sort((a, b) => {
+    let cmp
+    if (sortMode === 'recent') cmp = (isTrashView ? (b.trashedAt ?? b.updatedAt) - (a.trashedAt ?? a.updatedAt) : b.updatedAt - a.updatedAt)
+    else cmp = a.name.localeCompare(b.name)
+    return sortDir === 'asc' ? -cmp : cmp
+  })
+
+  // first entry of each date section (Today, Yesterday, Last month...) gets a header
+  const groupStarts = new Map()
+  if (sortMode === 'recent') {
+    let prevLabel = null
+    for (const f of visibleFiles) {
+      const label = dateGroupLabel(isTrashView ? (f.trashedAt ?? f.updatedAt) : f.updatedAt)
+      if (label !== prevLabel) groupStarts.set(f.id, label)
+      prevLabel = label
+    }
+  }
+
+  const allVisibleSelected = visibleFiles.length > 0 && visibleFiles.every(f => selectedIds.has(f.id))
+
+  const folderName = (id) => folders.find(x => x.id === id)?.name || ''
+  const oldCount = nonTrashed.filter(n => n.legacy).length
+  const renameFolderPrompt = async (folder) => {
+    const name = await askText('Rename folder', folder.name, { label: 'Folder name', confirmLabel: 'Rename' })
+    if (name && name.trim()) setFolders(prev => prev.map(f => (f.id === folder.id ? { ...f, name: name.trim() } : f)))
+  }
+
+  // still reading saved notes: show the loading screen (kept after every hook so hooks always run in the same order)
+  if (!loaded) {
+    return (
+      <>
+        <Splash key="splash" ready={false} onDone={finishSplash} />
+        <style>{APP_CSS}</style>
+      </>
+    )
+  }
+
+  return (
+    <>
+      <Splash key="splash" ready onDone={finishSplash} />
+      <style>{APP_CSS}</style>
+      <div className={`shell theme-${theme}${framed ? ' is-framed' : ''}`}>
+        <div className="stage">
+          <div className={isMobile ? 'device is-mobile' : 'device is-desktop'}>
+            <div className={[theme === 'light' ? 'app' : `app ${theme}`, pagesActive ? 'pages-view' : '', wordLayout ? 'word-layout' : ''].filter(Boolean).join(' ')}>
+              {appView === 'home' ? (
+                <div className="home-layout">
+                  <a className="skip-link" href="#home-main" onClick={(e) => { e.preventDefault(); document.getElementById('home-main')?.focus() }}>Skip to entries</a>
+                  <aside className={sidebarCollapsed ? 'rail collapsed' : 'rail'}>
+                    <div className="rail-scroll">
+                      <div className="rail-profile-wrap" ref={profileRef}>
+                        <button className="rail-profile" onClick={() => setProfileMenuOpen(o => !o)}>
+                          <span className="rail-avatar">{initialsOf(profileName)}</span>
+                          <span className="rail-profile-info">
+                            <span className="rail-profile-name">{profileName}</span>
+                            <span className="rail-profile-sub">Private & offline</span>
+                          </span>
+                          <span className="rail-profile-caret"><ChevronDown size={14} /></span>
+                        </button>
+                        {profileMenuOpen && (
+                          <div className="kebab-dropdown rail-profile-dropdown">
+                            <button onClick={() => setProfileMenuOpen(false)}>View profile</button>
+                            <button onClick={() => setProfileMenuOpen(false)}>Account settings</button>
+                            <div className="kebab-divider" />
+                            <button onClick={() => setProfileMenuOpen(false)}>Sign out</button>
+                          </div>
+                        )}
+                      </div>
+
+                      <nav className="rail-nav">
+                        <button className="rail-nav-item theme-toggle" onClick={cycleTheme} title="Switch theme">
+                          <span className="rail-nav-icon"><ThemeIcon theme={NEXT_THEME[theme]} /></span>
+                          <span className="rail-nav-label">{THEME_META[NEXT_THEME[theme]].label}</span>
+                        </button>
+                        <button className={navFilter === NAV.ALL ? 'rail-nav-item active' : 'rail-nav-item'} onClick={() => goToNav(NAV.ALL)}>
+                          <span className="rail-nav-icon"><FileText size={16} /></span>
+                          <span className="rail-nav-label">All entries</span>
+                          <span className="rail-nav-count">{allCount}</span>
+                        </button>
+                        <button className={navFilter === NAV.OLD ? 'rail-nav-item active' : 'rail-nav-item'} onClick={() => goToNav(NAV.OLD)}>
+                          <span className="rail-nav-icon"><File size={16} /></span>
+                          <span className="rail-nav-label">Old entries</span>
+                        </button>
+                        <button className={navFilter === NAV.FAVORITES ? 'rail-nav-item active' : 'rail-nav-item'} onClick={() => goToNav(NAV.FAVORITES)}>
+                          <span className="rail-nav-icon"><Star size={16} fill={navFilter === NAV.FAVORITES ? 'currentColor' : 'none'} /></span>
+                          <span className="rail-nav-label">Favorites</span>
+                          <span className="rail-nav-count">{favoritesCount}</span>
+                        </button>
+                        <button className={navFilter === NAV.TRASH ? 'rail-nav-item active' : 'rail-nav-item'} onClick={() => goToNav(NAV.TRASH)}>
+                          <span className="rail-nav-icon"><Trash2 size={16} /></span>
+                          <span className="rail-nav-label">Trash</span>
+                        </button>
+                      </nav>
+
+                      <div className="rail-nav-divider" />
+
+                      <nav className="rail-nav">
+                        <div className="rail-nav-item folders-header" role="button" tabIndex={0} aria-expanded={foldersExpanded} onClick={() => setFoldersExpanded(v => !v)} onKeyDown={(e) => { if (e.target === e.currentTarget && (e.key === 'Enter' || e.key === ' ')) { e.preventDefault(); setFoldersExpanded(v => !v) } }}>
+                          <span className="rail-nav-icon">
+                            <FolderIcon size={15} />
+                          </span>
+                          <span className="rail-nav-label">Folders</span>
+                          <button className="folder-add-btn" onClick={(e) => { e.stopPropagation(); addFolder() }} title="New folder" aria-label="New folder"><Plus size={12} strokeWidth={2.5} /></button>
+                          <span className="rail-nav-caret">{foldersExpanded ? <ChevronDown size={14} /> : <ChevronRight size={14} />}</span>
+                        </div>
+
+                        {foldersExpanded && folders.map(folder => (
+                          editingFolderId === folder.id ? (
+                            <div className="rail-nav-item folder-item folder-item-editing" key={folder.id}>
+                              <span className="rail-nav-icon"><FolderIcon size={15} aria-hidden="true" /></span>
+                              <input
+                                className="folder-rename-input"
+                                value={editingFolderName}
+                                autoFocus
+                                onChange={(e) => setEditingFolderName(e.target.value)}
+                                onKeyDown={(e) => { if (e.key === 'Enter') commitRenameFolder(); if (e.key === 'Escape') { setEditingFolderId(null); setEditingFolderName('') } }}
+                                onBlur={commitRenameFolder}
+                              />
+                            </div>
+                          ) : (
+                            <div key={folder.id} role="button" tabIndex={0} aria-current={navFilter === folder.id ? 'page' : undefined} className={navFilter === folder.id ? 'rail-nav-item folder-item active' : 'rail-nav-item folder-item'} onClick={() => goToNav(folder.id)} onKeyDown={(e) => { if (e.target === e.currentTarget && (e.key === 'Enter' || e.key === ' ')) { e.preventDefault(); goToNav(folder.id) } }}>
+                              <span className="rail-nav-icon"><FolderIcon size={15} aria-hidden="true" /></span>
+                              <span className="rail-nav-label">{folder.name}</span>
+                              {folderCounts[folder.id] > 0 && <span className="rail-nav-count">{folderCounts[folder.id]}</span>}
+                              <span className="folder-row-actions">
+                                <button onClick={(e) => { e.stopPropagation(); startRenameFolder(folder) }} title="Rename folder" aria-label="Rename folder"><Pencil size={12} /></button>
+                                {folders.length > 1 && <button onClick={(e) => { e.stopPropagation(); deleteFolder(folder) }} title="Delete folder" aria-label="Delete folder"><Trash2 size={12} /></button>}
+                              </span>
+                            </div>
+                          )
+                        ))}
+                      </nav>
+                    </div>
+
+                    <button
+                      className={sidebarCollapsed ? 'rail-edge-toggle collapsed' : 'rail-edge-toggle'}
+                      onClick={() => setSidebarCollapsed(c => !c)}
+                      title={sidebarCollapsed ? 'Open sidebar' : 'Close sidebar'}
+                      aria-label={sidebarCollapsed ? 'Open sidebar' : 'Close sidebar'}
+                    >
+                      {sidebarCollapsed ? <ChevronRight size={14} /> : <ChevronLeft size={14} />}
+                    </button>
+                  </aside>
+
+                  <main id="home-main" tabIndex={-1} className={['home-main', mobileSeg === 'folders' ? 'seg-folders' : '', selectionMode ? 'selecting' : ''].filter(Boolean).join(' ')} onTouchStart={(e) => { if (openSwipeRef.current && !e.target.closest('.swipe-wrap')) closeSwipe() }}>
+                    <div className="m-top">
+                      <h1 className="sr-only">{navLabel(navFilter, folders)}</h1>
+                      <div className="m-tabs" role="tablist" aria-label="Entries or folders">
+                        <button role="tab" aria-selected={mobileSeg === 'entries' && !isTrashView} className={mobileSeg === 'entries' && !isTrashView ? 'm-tab on' : 'm-tab'} onClick={() => { if (isTrashView) goToNav(NAV.ALL); setMobileSeg('entries') }}>Entries</button>
+                        <button role="tab" aria-selected={mobileSeg === 'folders' || isTrashView} className={mobileSeg === 'folders' || isTrashView ? 'm-tab on' : 'm-tab'} onClick={() => { setMobileSeg('folders'); setGearOpen(false) }}>Folders</button>
+                      </div>
+                      <div className="m-gear-wrap" ref={gearRef}>
+                        <button className="m-icon-btn" aria-label="Settings and more" aria-haspopup="true" aria-expanded={gearOpen} onClick={() => setGearOpen(o => !o)}><Settings size={19} /></button>
+                        {gearOpen && (
+                          <div className="kebab-dropdown m-gear-menu">
+                            {mobileSeg !== 'folders' && <button onClick={() => { setSelectionMode(true); setSelectedIds(new Set()); setGearOpen(false) }}><CheckSquare size={16} /> Select entries</button>}
+                            <button onClick={() => { triggerImport(); setGearOpen(false) }}><Upload size={16} /> Import file</button>
+                            <button onClick={() => { goToNav(NAV.TRASH); setMobileSeg('entries'); setGearOpen(false) }}><Trash2 size={16} /> Trash{trashedCount ? ` (${trashedCount})` : ''}</button>
+                            <div className="kebab-divider" />
+                            <button aria-pressed={sortMode === 'recent'} onClick={() => { setSortMode('recent'); setGearOpen(false) }}>Sort by date modified {sortMode === 'recent' && <Check size={15} className="m-menu-check" />}</button>
+                            <button aria-pressed={sortMode === 'name'} onClick={() => { setSortMode('name'); setGearOpen(false) }}>Sort by name {sortMode === 'name' && <Check size={15} className="m-menu-check" />}</button>
+                            <div className="kebab-divider" />
+                            <button onClick={() => { cycleTheme(); setGearOpen(false) }}><ThemeIcon theme={NEXT_THEME[theme]} size={16} /> Switch to {THEME_META[NEXT_THEME[theme]].label.toLowerCase()}</button>
+                            {isTrashView && (
+                              <>
+                                <div className="kebab-divider" />
+                                <button className="danger" onClick={() => { emptyTrash(); setGearOpen(false) }}><Trash2 size={16} /> Empty trash</button>
+                              </>
+                            )}
+                          </div>
+                        )}
+                      </div>
+                    </div>
+
+                    <div className="m-search-row">
+                      <div className="search-bar m-search">
+                        <span className="search-icon"><SearchIcon size={16} /></span>
+                        <input type="search" enterKeyHint="search" autoComplete="off" value={search} onChange={(e) => setSearch(e.target.value)} onKeyDown={(e) => { if (e.key === 'Enter') e.currentTarget.blur() }} placeholder={isTrashView ? 'Search trash' : 'Search entries'} aria-label="Search entries" />
+                        {search && <button className="search-clear" aria-label="Clear search" onClick={() => setSearch('')}><X size={16} /></button>}
+                      </div>
+                    </div>
+
+                    {!isTrashView && (
+                      <div className="m-chips" role="group" aria-label="Filter by folder">
+                        <button className={navFilter === NAV.ALL ? 'm-chip on' : 'm-chip'} style={{ '--chip': 'var(--accent)' }} aria-pressed={navFilter === NAV.ALL} onClick={() => { goToNav(NAV.ALL); setMobileSeg('entries') }}>
+                          <span className="m-chip-dot" aria-hidden="true" /><span className="m-chip-label">All</span>{allCount > 0 && <span className="m-chip-count">{allCount}</span>}
+                        </button>
+                        <button className={navFilter === NAV.FAVORITES ? 'm-chip on' : 'm-chip'} style={{ '--chip': 'var(--accent)' }} aria-pressed={navFilter === NAV.FAVORITES} onClick={() => { goToNav(NAV.FAVORITES); setMobileSeg('entries') }}>
+                          <Star size={14} fill={navFilter === NAV.FAVORITES ? 'currentColor' : 'none'} aria-hidden="true" /><span className="m-chip-label">Favorites</span>{favoritesCount > 0 && <span className="m-chip-count">{favoritesCount}</span>}
+                        </button>
+                        {folders.map(folder => (
+                          <button key={folder.id} className={navFilter === folder.id ? 'm-chip on' : 'm-chip'} style={{ '--chip': folder.color }} aria-pressed={navFilter === folder.id} onClick={() => { goToNav(folder.id); setMobileSeg('entries') }}>
+                            <span className="m-chip-dot" aria-hidden="true" /><span className="m-chip-label">{folder.name}</span>{folderCounts[folder.id] > 0 && <span className="m-chip-count">{folderCounts[folder.id]}</span>}
+                          </button>
+                        ))}
+                        {oldCount > 0 && (
+                          <button className={navFilter === NAV.OLD ? 'm-chip on' : 'm-chip'} style={{ '--chip': 'var(--chip-neutral)' }} aria-pressed={navFilter === NAV.OLD} onClick={() => { goToNav(NAV.OLD); setMobileSeg('entries') }}>
+                            <span className="m-chip-dot" aria-hidden="true" /><span className="m-chip-label">Old entries</span><span className="m-chip-count">{oldCount}</span>
+                          </button>
+                        )}
+                        <button className="m-chip m-chip-add" onClick={() => { addFolder() }} aria-label="New folder"><Plus size={15} aria-hidden="true" /> New</button>
+                      </div>
+                    )}
+
+                    <div className="m-folders">
+                      <div className="m-folders-head">
+                        <h1 className="m-folders-title">Folders</h1>
+                        <div className="mf-head-tools">
+                          <button className="m-pill-btn" onClick={() => setFoldersEditing(e => !e)} aria-pressed={foldersEditing}>{foldersEditing ? 'Done' : 'Edit'}</button>
+                          <button className="m-pill-btn mf-add" onClick={async () => { if (await addFolder()) { setMobileSeg('entries'); setFoldersEditing(false) } }} aria-label="New folder"><Plus size={18} /></button>
+                        </div>
+                      </div>
+
+                      <div className="mf-quick" role="list" aria-label="Quick views">
+                        {[
+                          { key: 'all', nav: NAV.ALL, icon: <LayoutGrid size={18} />, name: 'All', count: allCount },
+                          { key: 'fav', nav: NAV.FAVORITES, icon: <Star size={18} />, name: 'Favorites', count: favoritesCount },
+                          ...(oldCount ? [{ key: 'old', nav: NAV.OLD, icon: <File size={18} />, name: 'Old', count: oldCount }] : []),
+                          { key: 'trash', nav: NAV.TRASH, icon: <Trash2 size={18} />, name: 'Trash', count: trashedCount },
+                        ].map(row => (
+                          <div key={row.key} role="listitem" className="mf-quick-item">
+                            <button className="mf-tile" onClick={() => { goToNav(row.nav); setMobileSeg('entries'); setFoldersEditing(false) }}>
+                              <span className="mf-tile-icon" aria-hidden="true">{row.icon}</span>
+                              <span className="mf-tile-name">{row.name}</span>
+                              <span className="mf-tile-count">{row.count}</span>
+                            </button>
+                          </div>
+                        ))}
+                      </div>
+
+                      <h2 className="m-section-label">My folders</h2>
+                      <div className="mf-list" role="list" aria-label="My folders">
+                        {folders.map(folder => (
+                          <div key={folder.id} className="mf-line" role="listitem">
+                            <button
+                              className="mf-row"
+                              onClick={() => (foldersEditing ? renameFolderPrompt(folder) : (goToNav(folder.id), setMobileSeg('entries')))}
+                              aria-label={foldersEditing ? `Rename ${folder.name}` : `${folder.name}, ${countLabel(folderCounts[folder.id] || 0)}`}
+                            >
+                              <span className="mf-icon" style={{ '--chip': folder.color }} aria-hidden="true"><FolderIcon size={18} /></span>
+                              <span className="mf-name">{folder.name}</span>
+                              <span className="mf-count">{folderCounts[folder.id] || 0}</span>
+                              {foldersEditing ? <Pencil size={15} aria-hidden="true" /> : <ChevronRight size={16} className="mf-chevron" aria-hidden="true" />}
+                            </button>
+                            {foldersEditing && folders.length > 1 && (
+                              <button className="mf-del" aria-label={`Delete ${folder.name}`} onClick={() => deleteFolder(folder)}><Trash2 size={16} /></button>
+                            )}
+                          </div>
+                        ))}
+                      </div>
+                      {foldersEditing && <p className="mf-hint">Tap a folder to rename it, or the bin to delete it.</p>}
+                    </div>
+
+                    {selectionMode ? (
+                      <>
+                      <div className="selection-topbar" role="toolbar" aria-label="Selected entries">
+                        <div className="selection-head">
+                          <button className="selection-cancel" aria-label="Cancel selection" onClick={() => { setSelectionMode(false); setSelectedIds(new Set()); setSelectionMoveOpen(false); setSelectionMoreOpen(false) }}>
+                            <X size={18} />
+                          </button>
+                          <span className="selection-count" aria-live="polite">{selectedIds.size ? `${selectedIds.size} selected` : 'Select entries'}</span>
+                          <button className={allVisibleSelected ? 'selection-all on' : 'selection-all'} onClick={() => toggleSelectAllVisible(visibleFiles)} disabled={!visibleFiles.length}>
+                            {allVisibleSelected ? <CircleCheck size={16} /> : <Circle size={16} />}
+                            {allVisibleSelected ? 'Deselect all' : 'Select all'}
+                          </button>
+                        </div>
+                        <div className="selection-topbar-actions">
+                          {isTrashView ? (
+                            <>
+                              <button className="selection-action" onClick={restoreSelected} disabled={!selectedIds.size}><span className="selection-action-icon"><RotateCcw size={14} /></span> Restore</button>
+                              <button className="selection-action danger" onClick={deleteSelected} disabled={!selectedIds.size}><span className="selection-action-icon"><Trash2 size={14} /></span> Delete</button>
+                            </>
+                          ) : (
+                            <>
+                              <button className="selection-action" disabled={!selectedIds.size} onClick={() => { setSelectionMoreOpen(false); setSelectionMoveOpen(true) }}><span className="selection-action-icon"><FolderInput size={14} /></span> Move</button>
+                              <button className="selection-action" disabled={!selectedIds.size} onClick={lockSelected}><span className="selection-action-icon"><LockIcon size={14} /></span> Lock</button>
+                              <button className="selection-action" disabled={!selectedIds.size} onClick={shareSelected}><span className="selection-action-icon"><Share2 size={14} /></span> Share</button>
+                              {selectedIds.size === 1 && (
+                                <button className="selection-action" onClick={() => { setSelectionMoveOpen(false); setSelectionMoreOpen(true) }}><span className="selection-action-icon"><MoreVertical size={14} /></span> More</button>
+                              )}
+                              <button className="selection-action danger" disabled={!selectedIds.size} onClick={deleteSelected}><span className="selection-action-icon"><Trash2 size={14} /></span> Delete</button>
+                            </>
+                          )}
+                        </div>
+                      </div>
+
+                      {selectionMoveOpen && (
+                        <div className="sheet-scrim" onClick={() => setSelectionMoveOpen(false)}>
+                          <div className="sheet" role="dialog" aria-modal="true" aria-label="Move to folder" onClick={(e) => e.stopPropagation()}>
+                            <div className="sheet-grab" aria-hidden="true" />
+                            <h3 className="sheet-title">Move {selectedIds.size} {selectedIds.size === 1 ? 'entry' : 'entries'} to</h3>
+                            <div className="sheet-list">
+                              {folders.map(folder => {
+                                const picked = files.filter(f => selectedIds.has(f.id))
+                                const here = picked.length > 0 && picked.every(f => f.folder === folder.id)
+                                return (
+                                  <button key={folder.id} className={here ? 'sheet-row here' : 'sheet-row'} style={{ '--pill': folder.color }} onClick={() => moveSelectedToFolder(folder.id)} disabled={here} aria-current={here ? 'true' : undefined}>
+                                    <span className="sheet-row-icon"><FolderIcon size={18} /></span>
+                                    <span className="sheet-row-name">{folder.name}</span>
+                                    {here ? <span className="sheet-row-tag"><Check size={14} /> Here now</span> : <span className="sheet-row-count">{folderCounts[folder.id] || 0}</span>}
+                                  </button>
+                                )
+                              })}
+                              <button className="sheet-row new" onClick={moveSelectedToNewFolder}>
+                                <span className="sheet-row-icon"><Plus size={18} /></span>
+                                <span className="sheet-row-name">New folder</span>
+                              </button>
+                            </div>
+                          </div>
+                        </div>
+                      )}
+
+                      {selectionMoreOpen && selectedIds.size === 1 && (
+                        <div className="sheet-scrim" onClick={() => setSelectionMoreOpen(false)}>
+                          <div className="sheet" role="dialog" aria-modal="true" aria-label="More actions" onClick={(e) => e.stopPropagation()}>
+                            <div className="sheet-grab" aria-hidden="true" />
+                            <h3 className="sheet-title">More actions</h3>
+                            <div className="sheet-list">
+                              <button className="sheet-row plain" onClick={() => { setSelectionMoreOpen(false); renameFilePrompt(files.find(f => selectedIds.has(f.id))) }}><span className="sheet-row-icon"><Pencil size={18} /></span><span className="sheet-row-name">Rename</span></button>
+                              <button className="sheet-row plain" onClick={() => { setSelectionMoreOpen(false); exportFileAsPdf(files.find(f => selectedIds.has(f.id))) }}><span className="sheet-row-icon"><FileDown size={18} /></span><span className="sheet-row-name">Save as PDF</span></button>
+                              <button className="sheet-row plain" onClick={() => { setSelectionMoreOpen(false); exportFileAsDocx(files.find(f => selectedIds.has(f.id))) }}><span className="sheet-row-icon"><FileText size={18} /></span><span className="sheet-row-name">Save as Word</span></button>
+                            </div>
+                          </div>
+                        </div>
+                      )}
+                      </>
+                    ) : (
+                      <div className="home-header">
+                        <h1 className="home-title">{navLabel(navFilter, folders)}</h1>
+                        <div className="home-header-actions">
+                          <button className="topbar-btn" onClick={triggerImport} title="Import a .txt, .md, .html or Word (.docx) file">
+                            <span className="topbar-icon"><Upload size={14} /></span> Import File
+                          </button>
+                          <button className="topbar-btn" onClick={() => { setSelectionMode(true); setSelectedIds(new Set()) }} title="Select notes">
+                            <span className="topbar-icon"><CheckSquare size={14} /></span> Select
+                          </button>
+                          <div className="view-toggle" role="group" aria-label="Layout">
+                            <button className={viewMode === 'grid' ? 'on' : ''} aria-pressed={viewMode === 'grid'} onClick={() => setViewMode('grid')} title="Grid view" aria-label="Grid view"><LayoutGrid size={15} /></button>
+                            <button className={viewMode === 'list' ? 'on' : ''} aria-pressed={viewMode === 'list'} onClick={() => setViewMode('list')} title="List view" aria-label="List view"><List size={15} /></button>
+                          </div>
+                          <div className="search-bar">
+                            <span className="search-icon"><SearchIcon size={14} /></span>
+                            <input value={search} onChange={(e) => setSearch(e.target.value)} placeholder="Search" aria-label="Search notes" />
+                          </div>
+                          <div className="kebab-wrap" ref={kebabRef}>
+                            <button className="kebab-btn" onClick={() => setKebabOpen(o => !o)} aria-label="More options"><MoreVertical size={16} /></button>
+                            {kebabOpen && (
+                              <div className="kebab-dropdown">
+                                <button onClick={() => { setSortMode('recent'); setKebabOpen(false) }}>Sort by date modified</button>
+                                <button onClick={() => { setSortMode('name'); setKebabOpen(false) }}>Sort by name</button>
+                                <button onClick={() => { setViewMode(v => v === 'grid' ? 'list' : 'grid'); setKebabOpen(false) }}>
+                                  Switch to {viewMode === 'grid' ? 'list' : 'grid'} view
+                                </button>
+                                {isTrashView && (
+                                  <>
+                                    <div className="kebab-divider" />
+                                    <button className="danger" onClick={() => { emptyTrash(); setKebabOpen(false) }}>Empty trash</button>
+                                  </>
+                                )}
+                              </div>
+                            )}
+                          </div>
+                        </div>
+                      </div>
+                    )}
+
+                    <div className="home-subrow">
+                      <div className="home-subtitle">
+                        {countLabel(visibleFiles.length)}
+                        {search.trim() ? ` matching \u201c${search.trim()}\u201d${searchingAll ? ' in all folders' : ''}` : ''}
+                      </div>
+                      <div className="sort-header">
+                        <button className="sort-label" onClick={cycleSort} title="Change sort order">{sortMode === 'recent' ? 'Date modified' : 'Name'}</button>
+                        <span className="sort-divider">|</span>
+                        <button className="sort-dir" onClick={toggleSortDir} title="Toggle sort direction" aria-label="Toggle sort direction">{sortDir === 'desc' ? <ArrowDown size={13} /> : <ArrowUp size={13} />}</button>
+                      </div>
+                    </div>
+
+                    {visibleFiles.length === 0 ? (
+                      <div className="empty-state" role="status">
+                        <span className="empty-state-icon" aria-hidden="true">
+                          {search.trim() ? <SearchIcon size={24} /> : isTrashView ? <Trash2 size={24} /> : navFilter === NAV.FAVORITES ? <Star size={24} /> : <FileText size={24} />}
+                        </span>
+                        <p className="empty-state-title">
+                          {search.trim() ? 'No matches' : isTrashView ? 'Trash is empty' : navFilter === NAV.OLD ? 'No old entries' : navFilter === NAV.FAVORITES ? 'No favorites yet' : 'No entries here yet'}
+                        </p>
+                        <p className="empty-state-hint">
+                          {search.trim() ? 'Try a different word or clear the search.' : isTrashView ? 'Deleted entries stay here until you empty the trash.' : navFilter === NAV.OLD ? 'Entries from older versions will appear here.' : navFilter === NAV.FAVORITES ? 'Tap the star on an entry to keep it here.' : 'Start your first entry. It only takes a moment.'}
+                        </p>
+                        {!search.trim() && !isTrashView && navFilter !== NAV.OLD && navFilter !== NAV.FAVORITES && (
+                          <button className="empty-cta" onClick={addFile}><Plus size={16} /> Write an entry</button>
+                        )}
+                      </div>
+                    ) : (
+                      <div className={viewMode === 'list' ? 'card-grid list' : 'card-grid'}>
+                        {visibleFiles.map(f => {
+                          const selected = selectedIds.has(f.id)
+                          const groupLabel = groupStarts.get(f.id)
+                          const showGroup = !!groupLabel
+                          return (
+                            <Fragment key={f.id}>
+                            {showGroup && <div className="date-group-header" role="heading" aria-level={3}>{groupLabel}</div>}
+                            <div className="swipe-wrap">
+                            {!selectionMode && (
+                              <>
+                                {!isTrashView && (
+                                  <button className="swipe-act swipe-fav" tabIndex={-1} aria-hidden="true" onClick={() => { toggleFavorite(f.id); closeSwipe() }}>
+                                    <Star size={20} fill={f.favorite ? 'currentColor' : 'none'} /><span className="swipe-idle">{f.favorite ? 'Unstar' : 'Star'}</span><span className="swipe-armed">{f.favorite ? 'Release to unstar' : 'Release to star'}</span>
+                                  </button>
+                                )}
+                                <button className="swipe-act swipe-del" tabIndex={-1} aria-hidden="true" onClick={(e) => swipeDelete(f, e.currentTarget.parentElement.querySelector('.note-card'))}>
+                                  <Trash2 size={20} /><span className="swipe-idle">Delete</span><span className="swipe-armed">Release to delete</span>
+                                </button>
+                              </>
+                            )}
+                            <div
+                              className={selected ? 'note-card selected' : 'note-card'}
+                              style={{ '--note-accent': colorForId(f.id) }}
+                              onTouchStart={(e) => { onSwipeStart(e, f.id); startPress(e, f) }}
+                              onTouchMove={(e) => { onSwipeMove(e); movePress(e) }}
+                              onTouchEnd={() => { cancelPress(); onSwipeEnd(f) }}
+                              onTouchCancel={(e) => {
+                                cancelPress()
+                                if (!swipeRef.current?.active) { swipeRef.current = null; return }
+                                swipeRef.current = null
+                                openSwipeRef.current = null
+                                e.currentTarget.style.transition = ''
+                                e.currentTarget.style.translate = ''
+                                delete e.currentTarget.parentElement.dataset.armed
+                                releaseDir(e.currentTarget)
+                              }}
+                              onMouseDown={(e) => { if (e.button === 0 && !('ontouchstart' in window)) startPress(e, f) }}
+                              onMouseMove={movePress}
+                              onMouseUp={cancelPress}
+                              onMouseLeave={cancelPress}
+                              onContextMenu={(e) => {
+                                e.preventDefault()
+                                if (!selectionMode && Date.now() - lastLongPress.current > 700) {
+                                  cancelPress()
+                                  lastLongPress.current = Date.now()
+                                  setSelectionMode(true)
+                                  setSelectedIds(new Set([f.id]))
+                                }
+                              }}
+                              onClick={() => {
+                                if (Date.now() - lastLongPress.current < 700) return
+                                if (Date.now() - lastSwipeAt.current < 350) return
+                                if (openSwipeRef.current) { closeSwipe(); return }
+                                if (selectionMode) toggleSelect(f.id)
+                                else if (!isTrashView) openFile(f.id)
+                              }}
+                            >
+                              {selectionMode && <span className={selected ? 'select-check on' : 'select-check'}>{selected && <Check size={12} strokeWidth={3} />}</span>}
+                              {!selectionMode && !isTrashView && (
+                                <button className={f.favorite ? 'note-card-star on' : 'note-card-star'} onClick={(e) => { e.stopPropagation(); toggleFavorite(f.id) }} title={f.favorite ? 'Unfavorite' : 'Favorite'} aria-label={`Favorite ${f.name || 'Untitled'}`} aria-pressed={!!f.favorite}>
+                                  <Star size={13} fill={f.favorite ? 'currentColor' : 'none'} />
+                                </button>
+                              )}
+                              {!selectionMode && isTrashView && (
+                                <button className="note-card-restore" onClick={(e) => { e.stopPropagation(); restoreFile(f.id) }} title="Restore" aria-label={`Restore ${f.name || 'Untitled'}`}><RotateCcw size={13} /></button>
+                              )}
+                              <div className="note-card-thumb">
+                                <span className="note-card-snippet">{searching ? highlightNodes(excerptOf(f, terms), terms) : (snippetOf(allHtml(f)) || 'A blank page, waiting...')}</span>
+                              </div>
+                              <button className="note-card-caption note-card-open" aria-pressed={selectionMode ? selected : undefined}>
+                                {searching ? highlightNodes(f.name || 'Untitled', terms) : (f.name || 'Untitled')}
+                                {f.locked && <span className="caption-lock" aria-label="Locked"><LockIcon size={10} /></span>}
+                                {f.favorite && !isTrashView && <span className="caption-star" aria-label="Favorite"><Star size={10} fill="currentColor" /></span>}
+                              </button>
+                              <span className="m-card-sub">{f.trashed ? 'Deleted ' : ''}{[!f.trashed && folderName(f.folder), formatDate(f.trashed ? (f.trashedAt ?? f.updatedAt) : f.updatedAt)].filter(Boolean).join(' \u00b7 ')}</span>
+                              {searching && bodyHit(f, terms) && <span className="m-card-hit">{highlightNodes(excerptOf(f, terms), terms)}</span>}
+                              <span className="note-card-date">{formatDate(f.trashed ? (f.trashedAt ?? f.updatedAt) : f.updatedAt)}</span>
+                              {!selectionMode && !isTrashView && (
+                                <button className="note-card-select" onClick={(e) => { e.stopPropagation(); setSelectionMode(true); setSelectedIds(new Set([f.id])) }} title="Select" aria-label={`Select ${f.name || 'Untitled'}`}>
+                                  <span className="note-card-select-dot" />
+                                </button>
+                              )}
+                              {!selectionMode && isTrashView && (
+                                <button className="note-card-delete" onClick={(e) => { e.stopPropagation(); deleteFile(f.id) }} title="Delete permanently" aria-label={`Delete ${f.name || 'Untitled'} permanently`}><X size={13} /></button>
+                              )}
+                            </div>
+                            </div>
+                            </Fragment>
+                          )
+                        })}
+                      </div>
+                    )}
+
+                    {!isTrashView && !selectionMode && (
+                      <button className="fab-new-note" onClick={addFile} title="Write a new entry">
+                        <span className="fab-icon"><FilePlus size={16} /></span>
+                        <span className="fab-label">New entry</span>
+                      </button>
+                    )}
+
+                    {toast && <div className="toast" role="status" aria-live="polite">{toast}</div>}
+                    {undo && !toast && (
+                      <div className="toast undo-toast" role="status" aria-live="polite">
+                        <span><strong>“{undo.name}” moved to Trash</strong><small>Don’t worry, you can still get it back.</small></span>
+                        <button onClick={() => { restoreFile(undo.id); setUndo(null); setToast('Restored') }}>Undo</button>
+                      </div>
+                    )}
+                  </main>
+
+                </div>
+              ) : !active ? (
+                <div className="editor-layout">
+                  <div className="word-topbar">
+                    <button className="word-return-btn" onClick={goHome}><ArrowLeft size={14} /> Return</button>
+                  </div>
+                  <p className="empty-state">No document open.</p>
+                </div>
+              ) : (
+                <div className="editor-layout">
+                  <div className="m-word-bar">
+                    <div className="m-word-row">
+                      <button className="m-word-btn" onClick={goHome} aria-label="Done, save and return"><Check size={24} /></button>
+                      {active.locked && <LockIcon size={15} className="m-word-lock" aria-label="Locked" />}
+                      <input
+                        className="m-word-title"
+                        value={active.name === 'Untitled' && !titleTyped ? '' : active.name}
+                        onChange={(e) => { setTitleTyped(true); renameActive(e.target.value) }}
+                        onFocus={() => { setMobileMore(false); setMobileRibbon(false) }}
+                        onBlur={() => setTitleTyped(false)}
+                        onKeyDown={(e) => { if (e.key === 'Enter' && !e.nativeEvent.isComposing) { e.preventDefault(); focusBodyStart() } }}
+                        placeholder="Title"
+                        aria-label="Document title"
+                        enterKeyHint="next"
+                        disabled={active.locked || readingView}
+                      />
+                      <button className="m-word-btn" onClick={() => { setMobileMore(false); setMobileRibbon(false); openFind(false) }} aria-label="Find in entry" title="Find in entry"><SearchIcon size={21} /></button>
+                      <div className="m-word-more-wrap">
+                        <button className="m-word-btn" onClick={() => { setMobileMore(o => !o); setMobileRibbon(false) }} aria-label="More" aria-haspopup="true" aria-expanded={mobileMore}><MoreVertical size={21} /></button>
+                        {mobileMore && (
+                          <div className="m-word-menu" role="menu">
+                            <div className="m-menu-sec">Find</div>
+                            <button role="menuitem" onClick={() => { setMobileMore(false); openFind(false) }}><SearchIcon size={17} /> Find in entry</button>
+                            <button role="menuitem" onClick={() => { openFind(true) }}><ArrowLeftRight size={17} /> Find and replace</button>
+                            <button role="menuitem" onClick={() => { setToast(`${wordCount(allHtml(active))} words \u00b7 ${charCount(allHtml(active))} characters`); setMobileMore(false) }}><Hash size={17} /> Word count</button>
+
+                            <div className="m-menu-sec">View</div>
+                            <button role="menuitemcheckbox" aria-checked={readingView} onClick={() => { setReadingView(r => !r); setMobileMore(false) }}><BookOpen size={17} /> Reading view <span className="m-menu-state">{readingView ? 'On' : 'Off'}</span></button>
+                            <button role="menuitemcheckbox" aria-checked={pagesView} onClick={() => { setPagesView(v => !v); setMobileMore(false) }}>{pagesView ? <FileText size={17} /> : <Smartphone size={17} />} Page layout <span className="m-menu-state">{pagesView ? 'On' : 'Off'}</span></button>
+                            {!pagesActive && (
+                              <div className="m-word-menu-zoom" role="group" aria-label="Zoom">
+                                <span><ZoomIn size={17} /> Zoom</span>
+                                <div>
+                                  <button onClick={() => changeZoom(z => z - 10)} disabled={zoom <= 50} aria-label="Zoom out"><Minus size={16} /></button>
+                                  <button className="zoom-reset" onClick={() => changeZoom(100)} aria-label="Reset zoom to 100 percent">{zoom}%</button>
+                                  <button onClick={() => changeZoom(z => z + 10)} disabled={zoom >= 200} aria-label="Zoom in"><Plus size={16} /></button>
+                                </div>
+                              </div>
+                            )}
+                            <button role="menuitem" onClick={() => { cycleTheme(); setMobileMore(false) }}><ThemeIcon theme={NEXT_THEME[theme]} size={17} /> Theme <span className="m-menu-state">{THEME_META[theme].label.replace(' mode', '')}</span></button>
+
+                            <div className="m-menu-sec">Review</div>
+                            <button role="menuitemcheckbox" aria-checked={spellCheckOn} onClick={() => { setSpellCheckOn(v => !v); setToast(spellCheckOn ? 'Spell check off' : 'Spell check on'); setMobileMore(false) }}><SpellCheck size={17} /> Spell check <span className="m-menu-state">{spellCheckOn ? 'On' : 'Off'}</span></button>
+                            {editable && <button role="menuitem" onClick={() => { setMobileMore(false); insertComment() }}><MessageSquarePlus size={17} /> Add comment</button>}
+
+                            <div className="m-menu-sec">Entry</div>
+                            <button role="menuitem" onClick={() => { saveDocument(); setMobileMore(false) }}><Save size={17} /> Save</button>
+                            <button role="menuitem" onClick={() => { addPage(); setMobileMore(false) }}><FilePlus2 size={17} /> New page</button>
+                            {activePages.length > 1 && !active.locked && (
+                              <button role="menuitem" className="danger" onClick={() => { setMobileMore(false); deletePage(activePageIndex) }}><Trash2 size={17} /> Delete page {activePageIndex + 1}</button>
+                            )}
+                            <button role="menuitem" onClick={() => { triggerImport(); setMobileMore(false) }}><Upload size={17} /> Import file</button>
+
+                            <div className="m-menu-sec">Share</div>
+                            <button role="menuitem" onClick={() => { exportPdf(); setMobileMore(false) }}><FileDown size={17} /> Save as PDF</button>
+                            <button role="menuitem" onClick={() => { printDocument(); setMobileMore(false) }}><Printer size={17} /> Print</button>
+                            <button role="menuitem" onClick={() => { downloadTxt(); setMobileMore(false) }}><Download size={17} /> Export as text</button>
+                            <button role="menuitem" onClick={() => { exportDocx(); setMobileMore(false) }}><Download size={17} /> Export as Word</button>
+                          </div>
+                        )}
+                      </div>
+                    </div>
+                  </div>
+                  <div className="word-topbar">
+                    <div className="word-topbar-left">
+                      <button className="word-return-btn" onClick={goHome} title="Save and go back to all notes"><ArrowLeft size={14} /> Notes</button>
+                      <span className="word-topbar-divider" />
+                      <div className="qat" role="toolbar" aria-label="Quick access">
+                        <button className="word-icon-btn" onMouseDown={(e) => e.preventDefault()} onClick={saveDocument} title="Save (Ctrl+S)" aria-label="Save"><Save size={15} /></button>
+                        <button className="word-icon-btn" onMouseDown={(e) => e.preventDefault()} onClick={() => exec('undo')} disabled={!canUndo} title="Undo (Ctrl+Z)" aria-label="Undo"><Undo2 size={15} /></button>
+                        <button className="word-icon-btn" onMouseDown={(e) => e.preventDefault()} onClick={() => exec('redo')} disabled={!canRedo} title="Redo (Ctrl+Y)" aria-label="Redo"><Redo2 size={15} /></button>
+                      </div>
+                    </div>
+                    <div className="word-topbar-title">
+                      <span className="word-topbar-name">{active.name || 'Untitled'}</span>
+                      {active.locked && (
+                        <button className="menubar-lock-badge" onClick={unlockEntry} title="This entry is locked. Click to unlock.">
+                          <LockIcon size={11} /> Locked
+                        </button>
+                      )}
+                      <span className={saveState === 'saved' ? 'word-topbar-status saved' : 'word-topbar-status'} role="status">
+                        {saveState === 'saved' ? <CircleCheck size={12} /> : <CircleDot size={12} />}
+                        {saveState === 'saved' ? 'All changes saved' : 'Saving…'}
+                      </span>
+                    </div>
+                    <div className="word-topbar-right">
+                      <span className="word-topbar-user">
+                        <span className="word-topbar-avatar">{initialsOf(profileName)}</span>
+                        {profileName}
+                      </span>
+                      <RibbonMenu open={openMenu === 'export'} onToggle={() => toggleMenu('export')} triggerClass="word-share-btn" title="Export or print" align="right"
+                        trigger={<><Download size={13} /> Export <ChevronDown size={12} /></>}>
+                        <button className="ribbon-pop-item" role="menuitem" onClick={() => { setOpenMenu(null); exportDocx() }}><Download size={14} /> Word document (.docx)</button>
+                        <button className="ribbon-pop-item" role="menuitem" onClick={() => { setOpenMenu(null); downloadTxt() }}><FileText size={14} /> Plain text (.txt)</button>
+                        <button className="ribbon-pop-item" role="menuitem" onClick={() => { setOpenMenu(null); exportPdf() }}><FileDown size={14} /> Save as PDF</button>
+                        <button className="ribbon-pop-item" role="menuitem" onClick={() => { setOpenMenu(null); printDocument() }}><Printer size={14} /> Print</button>
+                      </RibbonMenu>
+                    </div>
+                  </div>
+
+                  {!isMobile && (
+                  <div className={mobileRibbon ? 'word-ribbon m-open' : ribbonPeek ? 'word-ribbon peek' : 'word-ribbon'}>
+                    <div className="word-ribbon-tabs" role="tablist" aria-label="Ribbon tabs" onKeyDown={onTabKeyDown}>
+                      {ribbonTabs.map(tab => (
+                        <button
+                          key={tab}
+                          id={`ribbon-tab-${tab}`}
+                          className={(tab === 'File' ? 'word-ribbon-tab word-ribbon-tab-file' : 'word-ribbon-tab') + (tabNow === tab ? ' active' : '')}
+                          role="tab"
+                          aria-selected={tabNow === tab}
+                          aria-controls="ribbon-panel"
+                          tabIndex={tabNow === tab ? 0 : -1}
+                          onClick={() => pickTab(tab)}
+                          onDoubleClick={() => { setRibbonCollapsed(c => !c); setRibbonPeek(false) }}
+                        >
+                          {tab}
+                        </button>
+                      ))}
+                      <button
+                        className="ribbon-collapse-toggle"
+                        onClick={() => { if (isMobile) setMobileRibbon(false); else { setRibbonCollapsed(c => !c); setRibbonPeek(false) } }}
+                        title={isMobile ? 'Close the ribbon' : ribbonCollapsed ? 'Keep the ribbon open' : 'Collapse the ribbon (double-click a tab to bring it back)'}
+                        aria-label={isMobile ? 'Close the ribbon' : ribbonCollapsed ? 'Keep the ribbon open' : 'Collapse the ribbon'}
+                      >
+                        {isMobile || !ribbonCollapsed ? (isMobile ? <ChevronDown size={16} /> : <ChevronUp size={14} />) : <ChevronDown size={14} />}
+                      </button>
+                    </div>
+
+                    {(!ribbonCollapsed || ribbonPeek) && (
+                      <div className="word-ribbon-body" id="ribbon-panel" role="tabpanel" aria-labelledby={`ribbon-tab-${tabNow}`} onMouseDown={keepSelection}>
+                        {tabNow === 'File' && (
+                          <>
+                            <div className="ribbon-group">
+                              <div className="ribbon-group-content">
+                                <button className="ribbon-btn ribbon-tile" onClick={saveDocument} title="Save (Ctrl+S)"><Save size={22} />Save</button>
+                                <button className="ribbon-btn ribbon-tile" onClick={addFile} title="Start a new document"><FilePlus2 size={22} />New</button>
+                                <button className="ribbon-btn ribbon-tile" onClick={triggerImport} title="Open a Word, text or HTML file"><Upload size={22} />Import</button>
+                                <button className="ribbon-btn ribbon-tile" onClick={goHome} title="Save and go back to all notes"><ArrowLeft size={22} />All notes</button>
+                              </div>
+                              <div className="ribbon-group-label">Document</div>
+                            </div>
+                            <div className="ribbon-group">
+                              <div className="ribbon-group-content">
+                                <button className="ribbon-btn ribbon-tile" onClick={exportDocx} title="Save a copy as a Word document"><Download size={22} />Word</button>
+                                <button className="ribbon-btn ribbon-tile" onClick={downloadTxt} title="Save a copy as plain text"><FileText size={22} />Text</button>
+                                <button className="ribbon-btn ribbon-tile" onClick={printDocument} title="Print or save as PDF"><Printer size={22} />Print</button>
+                              </div>
+                              <div className="ribbon-group-label">Export</div>
+                            </div>
+                            <div className="ribbon-group">
+                              <div className="ribbon-group-content ribbon-group-stacked">
+                                <label className="ribbon-field">
+                                  <span><FolderInput size={13} /> Folder</span>
+                                  <select className="ribbon-select" aria-label="Move to folder" value={active.folder} onChange={(e) => setFiles(prev => prev.map(f => (f.id === activeId ? { ...f, folder: e.target.value } : f)))}>
+                                    {folders.map(f => <option key={f.id} value={f.id}>{f.name}</option>)}
+                                  </select>
+                                </label>
+                              </div>
+                              <div className="ribbon-group-label">Organize</div>
+                            </div>
+                            <div className="ribbon-group">
+                              <div className="ribbon-group-content">
+                                <button className="ribbon-btn ribbon-tile" onClick={showKeyboardShortcuts}><Keyboard size={22} />Shortcuts</button>
+                                <button className="ribbon-btn ribbon-tile" onClick={showAbout}><Info size={22} />About</button>
+                              </div>
+                              <div className="ribbon-group-label">Help</div>
+                            </div>
+                          </>
+                        )}
+
+                        {tabNow === 'Home' && (
+                          <>
+                            {lockNotice}
+                            <div className="ribbon-group">
+                              <div className="ribbon-group-content ribbon-clipboard">
+                                <button className="ribbon-btn ribbon-tile" onClick={pasteFromClipboard} disabled={!editable} title="Paste (Ctrl+V)"><Clipboard size={22} />Paste</button>
+                                <div className="ribbon-clipboard-mini">
+                                  <button className="ribbon-btn ribbon-btn-row" onClick={() => copyOrCut('cut')} disabled={!editable || !hasSel} title="Cut (Ctrl+X)"><Scissors size={13} />Cut</button>
+                                  <button className="ribbon-btn ribbon-btn-row" onClick={() => copyOrCut('copy')} disabled={!hasSel} title="Copy (Ctrl+C)"><Copy size={13} />Copy</button>
+                                </div>
+                              </div>
+                              <div className="ribbon-group-label">Clipboard</div>
+                            </div>
+
+                            <div className="ribbon-group" inert={!editable}>
+                              <div className="ribbon-group-content ribbon-group-stacked">
+                                <div className="ribbon-row">
+                                  <select className="ribbon-select ribbon-select-font" aria-label="Font" value={fmt.fontName || font} onChange={(e) => { setFont(e.target.value); exec('fontName', e.target.value) }}>
+                                    {FONTS.map(f => <option key={f} value={f}>{f.split(',')[0].replace(/"/g, '')}</option>)}
+                                  </select>
+                                  <select className="ribbon-select ribbon-select-narrow" aria-label="Font size" onChange={(e) => exec('fontSize', e.target.value)} value={fmt.fontSize || '3'}>
+                                    {SIZES.map(s => <option key={s.value} value={s.value}>{s.label}</option>)}
+                                  </select>
+                                  <button className="ribbon-btn" onClick={() => stepFontSize(1)} title="Bigger text" aria-label="Bigger text"><span className="font-step">A<Plus size={9} strokeWidth={3} /></span></button>
+                                  <button className="ribbon-btn" onClick={() => stepFontSize(-1)} title="Smaller text" aria-label="Smaller text"><span className="font-step">A<Minus size={9} strokeWidth={3} /></span></button>
+                                </div>
+                                <div className="ribbon-row">
+                                  <button className={fmt.bold ? 'ribbon-btn on' : 'ribbon-btn'} aria-pressed={!!fmt.bold} onClick={() => exec('bold')} title="Bold (Ctrl+B)"><Bold size={15} /></button>
+                                  <button className={fmt.italic ? 'ribbon-btn on' : 'ribbon-btn'} aria-pressed={!!fmt.italic} onClick={() => exec('italic')} title="Italic (Ctrl+I)"><Italic size={15} /></button>
+                                  <button className={fmt.underline ? 'ribbon-btn on' : 'ribbon-btn'} aria-pressed={!!fmt.underline} onClick={() => exec('underline')} title="Underline (Ctrl+U)"><Underline size={15} /></button>
+                                  <button className={fmt.strike ? 'ribbon-btn on' : 'ribbon-btn'} aria-pressed={!!fmt.strike} onClick={() => exec('strikeThrough')} title="Strikethrough"><Strikethrough size={15} /></button>
+                                  <span className="ribbon-sep" />
+                                  <span className="ribbon-split">
+                                    <button className="ribbon-btn ribbon-split-main" onClick={() => exec('foreColor', fgColor)} title="Text colour" aria-label="Text colour">
+                                      <span className="ribbon-color-icon"><Baseline size={15} /><span className="ribbon-swatch" style={{ background: fgColor }} /></span>
+                                    </button>
+                                    <RibbonMenu open={openMenu === 'fg'} onToggle={() => toggleMenu('fg')} triggerClass="ribbon-btn ribbon-split-caret" title="Choose a text colour" trigger={<ChevronDown size={11} />}>
+                                      <div className="ribbon-pop-title">Text colour</div>
+                                      <div className="ribbon-pop-palette">
+                                        {TEXT_COLORS.map(c => <button key={c} className={fgColor === c ? 'color-chip on' : 'color-chip'} style={{ background: c }} title={c} aria-label={c} onClick={() => { setFgColor(c); exec('foreColor', c); setOpenMenu(null) }} />)}
+                                      </div>
+                                      <label className="ribbon-pop-item ribbon-pop-custom">Custom colour…<input type="color" value={fgColor} onChange={(e) => { setFgColor(e.target.value); exec('foreColor', e.target.value) }} /></label>
+                                    </RibbonMenu>
+                                  </span>
+                                  <span className="ribbon-split">
+                                    <button className="ribbon-btn ribbon-split-main" onClick={() => exec('hiliteColor', hlColor)} title="Highlight" aria-label="Highlight">
+                                      <span className="ribbon-color-icon"><Highlighter size={15} /><span className="ribbon-swatch" style={{ background: hlColor }} /></span>
+                                    </button>
+                                    <RibbonMenu open={openMenu === 'hl'} onToggle={() => toggleMenu('hl')} triggerClass="ribbon-btn ribbon-split-caret" title="Choose a highlight colour" trigger={<ChevronDown size={11} />}>
+                                      <div className="ribbon-pop-title">Highlight</div>
+                                      <div className="ribbon-pop-palette">
+                                        {HIGHLIGHTS.map(c => <button key={c} className={hlColor === c ? 'color-chip on' : 'color-chip'} style={{ background: c }} title={c} aria-label={c} onClick={() => { setHlColor(c); exec('hiliteColor', c); setOpenMenu(null) }} />)}
+                                      </div>
+                                      <button className="ribbon-pop-item" role="menuitem" onClick={() => { exec('hiliteColor', 'transparent'); setOpenMenu(null) }}><Eraser size={14} /> Remove highlight</button>
+                                      <label className="ribbon-pop-item ribbon-pop-custom">Custom colour…<input type="color" value={hlColor} onChange={(e) => { setHlColor(e.target.value); exec('hiliteColor', e.target.value) }} /></label>
+                                    </RibbonMenu>
+                                  </span>
+                                  <RibbonMenu open={openMenu === 'more-text'} onToggle={() => toggleMenu('more-text')} triggerClass="ribbon-btn" title="More text options" trigger={<><CaseSensitive size={16} /><ChevronDown size={11} /></>}>
+                                    <button className={fmt.sub ? 'ribbon-pop-item on' : 'ribbon-pop-item'} role="menuitemcheckbox" aria-checked={!!fmt.sub} onClick={() => { exec('subscript'); setOpenMenu(null) }}><Subscript size={14} /> Subscript</button>
+                                    <button className={fmt.sup ? 'ribbon-pop-item on' : 'ribbon-pop-item'} role="menuitemcheckbox" aria-checked={!!fmt.sup} onClick={() => { exec('superscript'); setOpenMenu(null) }}><Superscript size={14} /> Superscript</button>
+                                    <button className="ribbon-pop-item" role="menuitem" disabled={!hasSel} onClick={() => { changeCase(); setOpenMenu(null) }}><CaseSensitive size={14} /> Change case</button>
+                                    <button className="ribbon-pop-item" role="menuitem" onClick={() => { exec('removeFormat'); setToast('Formatting cleared'); setOpenMenu(null) }}><Eraser size={14} /> Clear formatting</button>
+                                  </RibbonMenu>
+                                </div>
+                              </div>
+                              <div className="ribbon-group-label">Font</div>
+                            </div>
+
+                            <div className="ribbon-group" inert={!editable}>
+                              <div className="ribbon-group-content ribbon-group-stacked">
+                                <div className="ribbon-row">
+                                  <button className={fmt.ul ? 'ribbon-btn on' : 'ribbon-btn'} aria-pressed={!!fmt.ul} onClick={() => exec('insertUnorderedList')} title="Bulleted list"><List size={15} /></button>
+                                  <button className={fmt.ol ? 'ribbon-btn on' : 'ribbon-btn'} aria-pressed={!!fmt.ol} onClick={() => exec('insertOrderedList')} title="Numbered list"><ListOrdered size={15} /></button>
+                                  <span className="ribbon-sep" />
+                                  <button className="ribbon-btn" onClick={() => exec('outdent')} title="Decrease indent"><IndentDecrease size={15} /></button>
+                                  <button className="ribbon-btn" onClick={() => exec('indent')} title="Increase indent"><IndentIncrease size={15} /></button>
+                                </div>
+                                <div className="ribbon-row">
+                                  <button className={fmt.justifyLeft ? 'ribbon-btn on' : 'ribbon-btn'} aria-pressed={!!fmt.justifyLeft} onClick={() => exec('justifyLeft')} title="Align left"><AlignLeft size={15} /></button>
+                                  <button className={fmt.justifyCenter ? 'ribbon-btn on' : 'ribbon-btn'} aria-pressed={!!fmt.justifyCenter} onClick={() => exec('justifyCenter')} title="Center"><AlignCenter size={15} /></button>
+                                  <button className={fmt.justifyRight ? 'ribbon-btn on' : 'ribbon-btn'} aria-pressed={!!fmt.justifyRight} onClick={() => exec('justifyRight')} title="Align right"><AlignRight size={15} /></button>
+                                  <button className={fmt.justifyFull ? 'ribbon-btn on' : 'ribbon-btn'} aria-pressed={!!fmt.justifyFull} onClick={() => exec('justifyFull')} title="Justify"><AlignJustify size={15} /></button>
+                                </div>
+                              </div>
+                              <div className="ribbon-group-label">Paragraph</div>
+                            </div>
+
+                            <div className="ribbon-group" inert={!editable}>
+                              <div className="ribbon-group-content ribbon-styles">
+                                {STYLE_PRESETS.map(preset => (
+                                  <button key={preset.id} className={(fmt.block || 'p') === preset.block && preset.id !== 'nospacing' ? 'style-swatch on' : 'style-swatch'} aria-pressed={(fmt.block || 'p') === preset.block && preset.id !== 'nospacing'} onClick={() => applyStyle(preset)} title={`Apply ${preset.label}`}>
+                                    <span className="style-swatch-preview">{preset.preview}</span>
+                                    <span className="style-swatch-label">{preset.label}</span>
+                                  </button>
+                                ))}
+                              </div>
+                              <div className="ribbon-group-label">Styles</div>
+                            </div>
+
+                            <div className="ribbon-group">
+                              <div className="ribbon-group-content ribbon-group-stacked">
+                                <button className="ribbon-btn ribbon-btn-row" onClick={() => openFind(false)} title="Find (Ctrl+F)"><SearchIcon size={13} />Find</button>
+                                <button className="ribbon-btn ribbon-btn-row" onClick={() => openFind(true)} title="Replace (Ctrl+H)"><ArrowLeftRight size={13} />Replace</button>
+                                <button className="ribbon-btn ribbon-btn-row" onClick={() => exec('selectAll')} disabled={!editable} title="Select all (Ctrl+A)"><MousePointer2 size={13} />Select all</button>
+                              </div>
+                              <div className="ribbon-group-label">Editing</div>
+                            </div>
+                          </>
+                        )}
+
+                        {tabNow === 'Insert' && (
+                          <>
+                            {lockNotice}
+                            <div className="ribbon-group" inert={!editable}>
+                              <div className="ribbon-group-content">
+                                <button className="ribbon-btn ribbon-tile" onClick={addPage} title="Add a page at the end"><FilePlus2 size={22} />New page</button>
+                                <button className="ribbon-btn ribbon-tile" onClick={() => deletePage(activePageIndex)} disabled={activePages.length <= 1} title={`Delete page ${activePageIndex + 1}`}><Trash2 size={22} />Delete page</button>
+                              </div>
+                              <div className="ribbon-group-label">Pages</div>
+                            </div>
+                            <div className="ribbon-group" inert={!editable}>
+                              <div className="ribbon-group-content">
+                                <button className="ribbon-btn ribbon-tile" onClick={insertPicture} title="Insert a picture"><ImageIcon size={22} />Picture</button>
+                                <button className="ribbon-btn ribbon-tile" onClick={insertTable} title="Insert a table"><Table size={22} />Table</button>
+                                <button className="ribbon-btn ribbon-tile" onClick={insertDivider} title="Insert a divider line"><Minus size={22} />Divider</button>
+                              </div>
+                              <div className="ribbon-group-label">Illustrations</div>
+                            </div>
+                            <div className="ribbon-group" inert={!editable}>
+                              <div className="ribbon-group-content">
+                                <button className="ribbon-btn ribbon-tile" onClick={insertLink} title="Insert a link"><Link2 size={22} />Link</button>
+                                <button className="ribbon-btn ribbon-tile" onClick={insertDate} title="Insert today's date"><Calendar size={22} />Date</button>
+                                <button className="ribbon-btn ribbon-tile" onClick={insertPageNumber} title="Insert the page number"><Hash size={22} />Page no.</button>
+                                <RibbonMenu open={openMenu === 'symbols'} onToggle={() => toggleMenu('symbols')} triggerClass="ribbon-btn ribbon-tile" title="Insert a symbol" trigger={<><span className="ribbon-tile-glyph">Ω</span>Symbol</>}>
+                                  <div className="ribbon-pop-title">Symbols</div>
+                                  <div className="ribbon-pop-palette symbols">
+                                    {QUICK_SYMBOLS.map(sym => <button key={sym} className="symbol-btn" onClick={() => { insertSymbol(sym); setOpenMenu(null) }} title={`Insert ${sym}`}>{sym}</button>)}
+                                  </div>
+                                </RibbonMenu>
+                              </div>
+                              <div className="ribbon-group-label">Text</div>
+                            </div>
+                            <div className="ribbon-group" inert={!editable}>
+                              <div className="ribbon-group-content">
+                                <button className="ribbon-btn ribbon-tile" onClick={insertTOC} title="Insert a table of contents"><ListTree size={22} />Contents</button>
+                                <button className="ribbon-btn ribbon-tile" onClick={insertFootnote} title="Insert a footnote"><StickyNote size={22} />Footnote</button>
+                              </div>
+                              <div className="ribbon-group-label">References</div>
+                            </div>
+                            <div className="ribbon-group" inert={!editable}>
+                              <div className="ribbon-group-content">
+                                <button className="ribbon-btn ribbon-tile" onClick={insertMergeField} title="Insert a merge field"><Users size={22} />Field</button>
+                                <button className="ribbon-btn ribbon-tile" onClick={finishMerge} title="Fill the fields in and export"><Send size={22} />Merge</button>
+                              </div>
+                              <div className="ribbon-group-label">Mail merge</div>
+                            </div>
+                          </>
+                        )}
+
+                        {tabNow === 'Layout' && (
+                          <>
+                            {lockNotice}
+                            <div className="ribbon-group" inert={!editable}>
+                              <div className="ribbon-group-content ribbon-group-stacked">
+                                <div className="ribbon-field">
+                                  <span>Margins</span>
+                                  <div className="seg" role="group" aria-label="Margins">
+                                    {MARGIN_OPTIONS.map(m => (
+                                      <button key={m.id} className={(active.margins || 'normal') === m.id ? 'seg-btn on' : 'seg-btn'} aria-pressed={(active.margins || 'normal') === m.id} onClick={() => setMargins(m.id)}>{m.label}</button>
+                                    ))}
+                                  </div>
+                                </div>
+                                <div className="ribbon-field">
+                                  <span>Orientation</span>
+                                  <div className="seg" role="group" aria-label="Orientation">
+                                    <button className={active.orientation !== 'landscape' ? 'seg-btn on' : 'seg-btn'} aria-pressed={active.orientation !== 'landscape'} onClick={() => setOrientationTo('portrait')}><RectangleVertical size={13} /> Portrait</button>
+                                    <button className={active.orientation === 'landscape' ? 'seg-btn on' : 'seg-btn'} aria-pressed={active.orientation === 'landscape'} onClick={() => setOrientationTo('landscape')}><RectangleHorizontal size={13} /> Landscape</button>
+                                  </div>
+                                </div>
+                              </div>
+                              <div className="ribbon-group-label">Page setup</div>
+                            </div>
+                            <div className="ribbon-group" inert={!editable}>
+                              <div className="ribbon-group-content ribbon-group-stacked">
+                                <div className="ribbon-field">
+                                  <span>Columns</span>
+                                  <div className="seg" role="group" aria-label="Columns">
+                                    {[1, 2, 3].map(n => (
+                                      <button key={n} className={(active.columns || 1) === n ? 'seg-btn on' : 'seg-btn'} aria-pressed={(active.columns || 1) === n} onClick={() => setColumnCount(n)}>{n}</button>
+                                    ))}
+                                  </div>
+                                </div>
+                                <label className="ribbon-field">
+                                  <span>Line spacing</span>
+                                  <select className="ribbon-select ribbon-select-narrow" aria-label="Line spacing" value={active.lineSpacing} onChange={(e) => setLineSpacing(Number(e.target.value))}>
+                                    <option value={1}>1.0</option>
+                                    <option value={1.15}>1.15</option>
+                                    <option value={1.5}>1.5</option>
+                                    <option value={1.8}>1.8</option>
+                                    <option value={2}>2.0</option>
+                                  </select>
+                                </label>
+                              </div>
+                              <div className="ribbon-group-label">Text layout</div>
+                            </div>
+                            <div className="ribbon-group" inert={!editable}>
+                              <div className="ribbon-group-content ribbon-group-stacked">
+                                <div className="ribbon-field">
+                                  <span>Accent</span>
+                                  <div className="ribbon-swatches">
+                                    {ACCENT_COLORS.map(c => (
+                                      <button key={c} className={active.accentColor === c ? 'color-swatch on' : 'color-swatch'} style={{ background: c }} onClick={() => setAccentColor(c)} title={c} aria-label={`Accent ${c}`} aria-pressed={active.accentColor === c} />
+                                    ))}
+                                    {active.accentColor && <button className="ribbon-btn" onClick={() => setAccentColor(null)} title="Reset colour" aria-label="Reset colour"><Eraser size={13} /></button>}
+                                  </div>
+                                </div>
+                                <div className="ribbon-row">
+                                  <button className="ribbon-btn ribbon-btn-labeled" onClick={cyclePageBorder} title="Change the page border"><Square size={14} />Border: {active.pageBorder === 'none' || !active.pageBorder ? 'none' : active.pageBorder}</button>
+                                  <button className={active.watermark ? 'ribbon-btn ribbon-btn-labeled on' : 'ribbon-btn ribbon-btn-labeled'} onClick={setWatermarkText} title="Add or change a watermark"><Type size={14} />{active.watermark ? `Watermark: ${active.watermark}` : 'Watermark'}</button>
+                                  {theme === 'diary' && <button className="ribbon-btn ribbon-btn-labeled" onClick={() => setPhotoPickerOpen(o => !o)} title="Choose the cover photo"><ImageIcon size={14} />Cover photo</button>}
+                                </div>
+                              </div>
+                              <div className="ribbon-group-label">Page look</div>
+                            </div>
+                          </>
+                        )}
+
+                        {tabNow === 'Review' && (
+                          <>
+                            <div className="ribbon-group">
+                              <div className="ribbon-group-content">
+                                <button className={spellCheckOn ? 'ribbon-btn ribbon-tile on' : 'ribbon-btn ribbon-tile'} aria-pressed={spellCheckOn} onClick={() => { setSpellCheckOn(s => !s); setToast(spellCheckOn ? 'Spell check off' : 'Spell check on') }} title="Underline misspelled words"><SpellCheck size={22} />Spelling</button>
+                                <button className="ribbon-btn ribbon-tile" onClick={() => setToast(`${wordCount(allHtml(active))} words · ${charCount(allHtml(active))} characters`)} title="Words and characters"><Hash size={22} />{wordCount(allHtml(active))} words</button>
+                              </div>
+                              <div className="ribbon-group-label">Proofing</div>
+                            </div>
+                            <div className="ribbon-group" inert={!editable}>
+                              <div className="ribbon-group-content">
+                                <button className="ribbon-btn ribbon-tile" onClick={insertComment} title="Add a comment"><MessageSquarePlus size={22} />Comment</button>
+                              </div>
+                              <div className="ribbon-group-label">Comments</div>
+                            </div>
+                          </>
+                        )}
+
+                        {tabNow === 'View' && (
+                          <>
+                            {!pagesActive && (
+                              <div className="ribbon-group">
+                                <div className="ribbon-group-content">
+                                  <button className="ribbon-btn ribbon-tile" onClick={zoomOut} disabled={zoom <= 50} title="Zoom out"><ZoomOut size={22} />Zoom out</button>
+                                  <button className="ribbon-btn ribbon-tile ribbon-tile-value" onClick={() => changeZoom(100)} title="Back to 100%"><span className="ribbon-tile-number">{zoom}%</span>Reset</button>
+                                  <button className="ribbon-btn ribbon-tile" onClick={zoomIn} disabled={zoom >= 200} title="Zoom in"><ZoomIn size={22} />Zoom in</button>
+                                </div>
+                                <div className="ribbon-group-label">Zoom</div>
+                              </div>
+                            )}
+                            <div className="ribbon-group">
+                              <div className="ribbon-group-content">
+                                <button className={!readingView ? 'ribbon-btn ribbon-tile on' : 'ribbon-btn ribbon-tile'} aria-pressed={!readingView} onClick={() => setReadingView(false)} title="Edit the document"><PenLine size={22} />Editing</button>
+                                <button className={readingView ? 'ribbon-btn ribbon-tile on' : 'ribbon-btn ribbon-tile'} aria-pressed={readingView} onClick={() => setReadingView(true)} title="Read without distractions"><BookOpen size={22} />Reading</button>
+                                <button className={sidebarCollapsed ? 'ribbon-btn ribbon-tile on' : 'ribbon-btn ribbon-tile'} aria-pressed={sidebarCollapsed} onClick={() => setSidebarCollapsed(s => !s)} title="Show or hide the folder list">{sidebarCollapsed ? <PanelLeft size={22} /> : <PanelLeftClose size={22} />}Folders</button>
+                              </div>
+                              <div className="ribbon-group-label">Show</div>
+                            </div>
+                            <div className="ribbon-group">
+                              <div className="ribbon-group-content">
+                                <button className="ribbon-btn ribbon-tile" onClick={cycleTheme} title={`Switch to ${THEME_META[NEXT_THEME[theme]].label}`}>
+                                  <ThemeIcon theme={NEXT_THEME[theme]} size={22} />{THEME_META[NEXT_THEME[theme]].label}
+                                </button>
+                              </div>
+                              <div className="ribbon-group-label">Theme: {THEME_META[theme].label.replace(' mode', '')}</div>
+                            </div>
+                          </>
+                        )}
+                      </div>
+                    )}
+                  </div>
+                  )}
+
+                  {mobileFind && (
+                    <div className="find-panel" role="search">
+                      <div className="find-row">
+                        <SearchIcon size={16} />
+                        <input
+                          ref={findInputRef}
+                          value={findText}
+                          onChange={(e) => { setFindText(e.target.value); setFindIdx(0) }}
+                          onKeyDown={(e) => {
+                            if (e.key === 'Enter') { e.preventDefault(); stepFind(e.shiftKey ? -1 : 1) }
+                            else if (e.key === 'Escape') { e.stopPropagation(); closeFind() }
+                          }}
+                          placeholder="Find in document"
+                          aria-label="Find in document"
+                          enterKeyHint="search"
+                          autoFocus
+                        />
+                        <span className="find-break" aria-hidden="true" />
+                        <span className="find-count" aria-live="polite">{findText ? (findCount ? `${Math.min(findIdx, findCount - 1) + 1} of ${findCount}` : 'No results') : ''}</span>
+                        <button type="button" className="find-step" onClick={() => stepFind(-1)} disabled={!findCount} aria-label="Previous match"><ChevronUp size={17} /></button>
+                        <button type="button" className="find-step" onClick={() => stepFind(1)} disabled={!findCount} aria-label="Next match"><ChevronDown size={17} /></button>
+                        <button type="button" className={findCase ? 'find-toggle on' : 'find-toggle'} aria-pressed={findCase} onClick={() => { setFindCase(c => !c); setFindIdx(0) }} title="Match case">Aa</button>
+                        <button type="button" className={findReplace ? 'find-toggle on' : 'find-toggle'} aria-pressed={findReplace} onClick={() => setFindReplace(r => !r)} title="Replace">Replace</button>
+                        <button type="button" className="find-close" onClick={closeFind} aria-label="Close find"><X size={17} /></button>
+                      </div>
+                      {findReplace && (
+                        <div className="find-row">
+                          <PenLine size={16} />
+                          <input
+                            value={replaceText}
+                            onChange={(e) => setReplaceText(e.target.value)}
+                            onKeyDown={(e) => { if (e.key === 'Enter') { e.preventDefault(); replaceCurrent() } else if (e.key === 'Escape') { e.stopPropagation(); closeFind() } }}
+                            placeholder="Replace with"
+                            aria-label="Replace with"
+                            enterKeyHint="done"
+                          />
+                          <button type="button" className="find-text-btn" onClick={replaceCurrent} disabled={!findCount}>Replace</button>
+                          <button type="button" className="find-text-btn" onClick={replaceAll} disabled={!findCount}>Replace all</button>
+                        </div>
+                      )}
+                    </div>
+                  )}
+
+                  <section className={['canvas', pagesActive ? 'pages-view' : '', wordLayout ? 'word-layout' : '', 'paginated'].filter(Boolean).join(' ')} ref={canvasRef}>
+                    {isMobile && activePages.length > 1 && (
+                      <div className={pageHud ? 'sn-page-hud on' : 'sn-page-hud'} aria-hidden="true"><span>{activePageIndex + 1} / {activePages.length}</span></div>
+                    )}
+                    <div className="canvas-stack" style={{ zoom: pagesActive ? undefined : wordLayout ? fitScale * zoom / 100 : zoom / 100 }}>
+                      {activePages.map((page, index) => (
+                        <div
+                          key={page.id}
+                          className={active.orientation === 'landscape' ? 'canvas-page-wrap orientation-landscape' : 'canvas-page-wrap'}
+                        >
+                          <div className="page-meta">
+                            <span>Page {index + 1} of {activePages.length}</span>
+                            {activePages.length > 1 && !active.locked && !readingView && (
+                              <button className="page-remove-btn" onClick={() => deletePage(index)} title={`Delete page ${index + 1}`} aria-label={`Delete page ${index + 1}`}><Trash2 size={13} /> Delete page</button>
+                            )}
+                          </div>
+                          <div
+                            className={[
+                              'canvas-page',
+                              index === activePageIndex ? 'is-current' : '',
+                              `margins-${active.margins || 'normal'}`,
+                              active.pageBorder && active.pageBorder !== 'none' ? `page-border-${active.pageBorder}` : '',
+                            ].filter(Boolean).join(' ')}
+                            data-page={`${index + 1} / ${activePages.length}`}
+                            onMouseDown={(e) => {
+                              setActivePageIndex(index)
+                              const body = pageRefs.current[index]
+                              // a click in the empty part of a page puts the caret at the end of its text
+                              if (e.target === e.currentTarget && body && !active.locked && !readingView && e.clientY > body.getBoundingClientRect().top) {
+                                e.preventDefault()
+                                body.focus()
+                                const r = document.createRange()
+                                r.selectNodeContents(body)
+                                r.collapse(false)
+                                const sel = window.getSelection()
+                                sel.removeAllRanges()
+                                sel.addRange(r)
+                              }
+                            }}
+                          >
+                            {active.watermark && (
+                              <div className="page-watermark" aria-hidden="true">{active.watermark}</div>
+                            )}
+                            {theme === 'diary' && index === 0 && (
+                              <div className="diary-photo-wrap" ref={photoPickerRef}>
+                                <button className="diary-photo" onClick={() => setPhotoPickerOpen(o => !o)} title="Change photo">
+                                  <span className="diary-photo-tape" aria-hidden="true" />
+                                  <img src={(PHOTO_OPTIONS.find(p => p.id === active.photo) ?? PHOTO_OPTIONS[0]).src} alt="" />
+                                </button>
+                                {photoPickerOpen && (
+                                  <div className="diary-photo-menu">
+                                    {PHOTO_OPTIONS.map(p => (
+                                      <button key={p.id} className={active.photo === p.id ? 'diary-photo-option on' : 'diary-photo-option'} onClick={() => setActivePhoto(p.id)} title={p.label}>
+                                        <img src={p.src} alt={p.label} />
+                                      </button>
+                                    ))}
+                                  </div>
+                                )}
+                              </div>
+                            )}
+                            {index === 0 && (
+                              <>
+                                <div className="canvas-rule" aria-hidden="true" style={active.accentColor ? { background: active.accentColor } : undefined}></div>
+                                <input
+                                  className="canvas-title"
+                                  value={active.name}
+                                  onChange={(e) => renameActive(e.target.value)}
+                                  placeholder="Title"
+                                  aria-label="Document title"
+                                  onKeyDown={(e) => { if (e.key === 'Enter' && !e.nativeEvent.isComposing) { e.preventDefault(); focusBodyStart() } }}
+                                  disabled={active.locked || readingView}
+                                />
+                              </>
+                            )}
+                            <div
+                              ref={(el) => { pageRefs.current[index] = el }}
+                              className="canvas-input"
+                              contentEditable={!active.locked && !readingView}
+                              suppressContentEditableWarning
+                              spellCheck={spellCheckOn}
+                              onFocus={() => setActivePageIndex(index)}
+                              onKeyDown={handleEditorKeyDown}
+                              onInput={(e) => {
+                                persistContent()
+                                const ne = e.nativeEvent
+                                if (!ne.isComposing) paginate({ shrink: /^delete/.test(ne.inputType || '') })
+                              }}
+                              onCompositionEnd={() => paginate({})}
+                              style={{
+                                fontFamily: font,
+                                lineHeight: active.lineSpacing || undefined,
+                                columnCount: active.columns > 1 ? active.columns : undefined,
+                                columnGap: active.columns > 1 ? '2.2em' : undefined,
+                              }}
+                              aria-label={`Page ${index + 1} body`}
+                            />
+                          </div>
+                        </div>
+                      ))}
+                    </div>
+
+                    {!readingView && (
+                      <div className="new-page-row">
+                        <button className="new-page-btn" onClick={addPage} title="Add another page to this document"><Plus size={15} /> New page</button>
+                      </div>
+                    )}
+
+                    <div className="canvas-status">
+                      <div className="canvas-status-left">
+                        <span>Page {activePageIndex + 1} of {activePages.length}</span>
+                        <span className="canvas-status-sep" />
+                        <span>{wordCount(allHtml(active))} words</span>
+                        <span className="canvas-status-sep" />
+                        <span className="canvas-status-item">
+                          <span className={saveState === 'saved' ? 'canvas-status-icon saved' : 'canvas-status-icon unsaved'} aria-hidden="true">{saveState === 'saved' ? <CircleCheck size={12} /> : <CircleDot size={12} />}</span>
+                          {saveState === 'saved' ? 'Saved' : 'Unsaved'}
+                        </span>
+                        <span className="canvas-status-sep" />
+                        <span>English (United States)</span>
+                      </div>
+                      <div className="canvas-status-right">
+                        <button className={!readingView ? 'canvas-status-btn active' : 'canvas-status-btn'} onClick={() => setReadingView(false)} title="Editing view" aria-label="Editing view"><PenLine size={13} /></button>
+                        <button className={readingView ? 'canvas-status-btn active' : 'canvas-status-btn'} onClick={() => setReadingView(true)} title="Reading view" aria-label="Reading view"><BookOpen size={13} /></button>
+                        <span className="canvas-status-sep" />
+                        <div className="zoom-control">
+                          <button className="zoom-btn" onClick={zoomOut} title="Zoom out" aria-label="Zoom out"><ZoomOut size={13} /></button>
+                          <input className="zoom-slider" type="range" min="50" max="200" step="10" value={zoom} onChange={(e) => setZoom(Number(e.target.value))} aria-label="Zoom level" />
+                          <button className="zoom-btn" onClick={zoomIn} title="Zoom in" aria-label="Zoom in"><ZoomIn size={13} /></button>
+                          <span className="zoom-label">{zoom}%</span>
+                        </div>
+                      </div>
+                    </div>
+                    {zoomHudOn && <div className="zoom-hud" role="status" aria-live="polite">{zoom}%</div>}
+                    {toast && <div className="toast" role="status" aria-live="polite">{toast}</div>}
+                  </section>
+
+                  {isMobile && mobileRibbon && !readingView && !active.locked && (
+                    <div className="m-sheet" id="m-sheet" role="region" aria-label="Formatting">
+                      <div className="m-sheet-head">
+                        <div className="m-sheet-tabs" role="tablist" aria-label="Formatting sections">
+                          {M_SHEET_TABS.map(({ id, label, Icon }) => (
+                            <button key={id} role="tab" aria-selected={mSheetTab === id} className={mSheetTab === id ? 'on' : undefined} onMouseDown={(e) => e.preventDefault()} onClick={() => setMSheetTab(id)}>
+                              <Icon size={18} /><span>{label}</span>
+                            </button>
+                          ))}
+                        </div>
+                        <button className="m-sheet-close" onMouseDown={(e) => e.preventDefault()} onClick={() => setMobileRibbon(false)} aria-label="Close formatting options"><ChevronDown size={22} /></button>
+                      </div>
+                      <div className="m-sheet-body" role="tabpanel" onMouseDown={keepSelection}>
+                        {mSheetTab === 'Text' && (
+                          <>
+                            <div className="m-sec">
+                              <div className="m-row">
+                                <select className="m-select m-select-font" aria-label="Font" value={fmt.fontName || font} onChange={(e) => { setFont(e.target.value); exec('fontName', e.target.value) }}>
+                                  {FONTS.map(f => <option key={f} value={f}>{f.split(',')[0].replace(/"/g, '')}</option>)}
+                                </select>
+                                <select className="m-select m-select-size" aria-label="Font size" value={fmt.fontSize || '3'} onChange={(e) => exec('fontSize', e.target.value)}>
+                                  {SIZES.map(sz => <option key={sz.value} value={sz.value}>{sz.label}</option>)}
+                                </select>
+                              </div>
+                              <div className="m-toggles">
+                                <button className={fmt.bold ? 'm-tog on' : 'm-tog'} aria-pressed={!!fmt.bold} onClick={() => exec('bold')} aria-label="Bold"><Bold size={20} strokeWidth={2.6} /></button>
+                                <button className={fmt.italic ? 'm-tog on' : 'm-tog'} aria-pressed={!!fmt.italic} onClick={() => exec('italic')} aria-label="Italic"><Italic size={20} /></button>
+                                <button className={fmt.underline ? 'm-tog on' : 'm-tog'} aria-pressed={!!fmt.underline} onClick={() => exec('underline')} aria-label="Underline"><Underline size={20} /></button>
+                                <button className={fmt.strike ? 'm-tog on' : 'm-tog'} aria-pressed={!!fmt.strike} onClick={() => exec('strikeThrough')} aria-label="Strikethrough"><Strikethrough size={20} /></button>
+                              </div>
+                              <div className="m-grid-2">
+                                <button className="m-btn" onClick={() => stepFontSize(-1)}><span className="font-step">A<Minus size={10} strokeWidth={3} /></span> Smaller</button>
+                                <button className="m-btn" onClick={() => stepFontSize(1)}><span className="font-step">A<Plus size={10} strokeWidth={3} /></span> Larger</button>
+                              </div>
+                            </div>
+                            <div className="m-sec">
+                              <div className="m-label">Text colour</div>
+                              <div className="m-swatches">
+                                {TEXT_COLORS.map(c => <button key={c} className={fgColor === c ? 'm-sw on' : 'm-sw'} style={{ background: c }} aria-label={`Text colour ${c}`} aria-pressed={fgColor === c} onClick={() => { setFgColor(c); exec('foreColor', c) }} />)}
+                                <label className="m-sw m-sw-custom" aria-label="Custom text colour"><Plus size={16} /><input type="color" value={fgColor} onChange={(e) => { setFgColor(e.target.value); exec('foreColor', e.target.value) }} /></label>
+                              </div>
+                            </div>
+                            <div className="m-sec">
+                              <div className="m-label">Highlight</div>
+                              <div className="m-swatches">
+                                {HIGHLIGHTS.map(c => <button key={c} className={hlColor === c ? 'm-sw on' : 'm-sw'} style={{ background: c }} aria-label={`Highlight ${c}`} aria-pressed={hlColor === c} onClick={() => { setHlColor(c); exec('hiliteColor', c) }} />)}
+                                <button className="m-sw m-sw-none" aria-label="Remove highlight" onClick={() => exec('hiliteColor', 'transparent')}><Eraser size={16} /></button>
+                              </div>
+                            </div>
+                            <div className="m-sec">
+                              <div className="m-label">More text options</div>
+                              <div className="m-grid-2">
+                                <button className={fmt.sub ? 'm-btn on' : 'm-btn'} aria-pressed={!!fmt.sub} onClick={() => exec('subscript')}>Subscript</button>
+                                <button className={fmt.sup ? 'm-btn on' : 'm-btn'} aria-pressed={!!fmt.sup} onClick={() => exec('superscript')}>Superscript</button>
+                                <button className="m-btn" disabled={!hasSel} onClick={() => changeCase()}><CaseSensitive size={17} /> Change case</button>
+                                <button className="m-btn" onClick={() => { exec('removeFormat'); setToast('Formatting cleared') }}><Eraser size={17} /> Clear format</button>
+                              </div>
+                            </div>
+                            <div className="m-sec">
+                              <div className="m-label">Clipboard</div>
+                              <div className="m-grid-4">
+                                <button className="m-tile" onClick={pasteFromClipboard}><Clipboard size={21} />Paste</button>
+                                <button className="m-tile" onClick={() => copyOrCut('cut')} disabled={!hasSel}><Scissors size={21} />Cut</button>
+                                <button className="m-tile" onClick={() => copyOrCut('copy')} disabled={!hasSel}><Copy size={21} />Copy</button>
+                                <button className="m-tile" onClick={() => exec('selectAll')}><MousePointer2 size={21} />Select all</button>
+                              </div>
+                            </div>
+                          </>
+                        )}
+
+                        {mSheetTab === 'Paragraph' && (
+                          <>
+                            <div className="m-sec">
+                              <div className="m-label">Style</div>
+                              <div className="m-grid-2">
+                                {STYLE_PRESETS.map(preset => (
+                                  <button key={preset.id} className={(fmt.block || 'p') === preset.block ? 'm-style on' : 'm-style'} data-style={preset.id} aria-pressed={(fmt.block || 'p') === preset.block} onClick={() => applyStyle(preset)}>
+                                    <span className="m-style-preview">{preset.preview}</span>
+                                    <span className="m-style-label">{preset.label}</span>
+                                  </button>
+                                ))}
+                              </div>
+                            </div>
+                            <div className="m-sec">
+                              <div className="m-label">Alignment</div>
+                              <div className="m-toggles">
+                                <button className={fmt.justifyLeft ? 'm-tog on' : 'm-tog'} aria-pressed={!!fmt.justifyLeft} onClick={() => exec('justifyLeft')} aria-label="Align left"><AlignLeft size={20} /></button>
+                                <button className={fmt.justifyCenter ? 'm-tog on' : 'm-tog'} aria-pressed={!!fmt.justifyCenter} onClick={() => exec('justifyCenter')} aria-label="Align centre"><AlignCenter size={20} /></button>
+                                <button className={fmt.justifyRight ? 'm-tog on' : 'm-tog'} aria-pressed={!!fmt.justifyRight} onClick={() => exec('justifyRight')} aria-label="Align right"><AlignRight size={20} /></button>
+                                <button className={fmt.justifyFull ? 'm-tog on' : 'm-tog'} aria-pressed={!!fmt.justifyFull} onClick={() => exec('justifyFull')} aria-label="Justify"><AlignJustify size={20} /></button>
+                              </div>
+                            </div>
+                            <div className="m-sec">
+                              <div className="m-label">Lists and indent</div>
+                              <div className="m-grid-4">
+                                <button className={fmt.ul ? 'm-tile on' : 'm-tile'} aria-pressed={!!fmt.ul} onClick={() => exec('insertUnorderedList')}><List size={21} />Bullets</button>
+                                <button className={fmt.ol ? 'm-tile on' : 'm-tile'} aria-pressed={!!fmt.ol} onClick={() => exec('insertOrderedList')}><ListOrdered size={21} />Numbers</button>
+                                <button className="m-tile" onClick={() => exec('outdent')}><IndentDecrease size={21} />Outdent</button>
+                                <button className="m-tile" onClick={() => exec('indent')}><IndentIncrease size={21} />Indent</button>
+                              </div>
+                            </div>
+                            <div className="m-sec">
+                              <div className="m-label">Line spacing</div>
+                              <div className="m-seg" role="group" aria-label="Line spacing">
+                                {[1, 1.15, 1.5, 2].map(n => (
+                                  <button key={n} className={Number(active.lineSpacing) === n ? 'on' : undefined} aria-pressed={Number(active.lineSpacing) === n} onClick={() => setLineSpacing(n)}>{n === 1 ? '1.0' : n === 2 ? '2.0' : n}</button>
+                                ))}
+                              </div>
+                            </div>
+                          </>
+                        )}
+
+                        {mSheetTab === 'Insert' && (
+                          <>
+                            <div className="m-sec">
+                              <div className="m-label">Add</div>
+                              <div className="m-grid-4">
+                                <button className="m-tile" onClick={insertPicture}><ImageIcon size={21} />Picture</button>
+                                <button className="m-tile" onClick={insertTable}><Table size={21} />Table</button>
+                                <button className="m-tile" onClick={insertDivider}><Minus size={21} />Divider</button>
+                                <button className="m-tile" onClick={insertLink}><Link2 size={21} />Link</button>
+                              </div>
+                            </div>
+                            <div className="m-sec">
+                              <div className="m-label">Text</div>
+                              <div className="m-grid-4">
+                                <button className="m-tile" onClick={insertDate}><Calendar size={21} />Date</button>
+                                <button className="m-tile" onClick={insertPageNumber}><Hash size={21} />Page no.</button>
+                                <button className={mSymbolsOpen ? 'm-tile on' : 'm-tile'} aria-pressed={mSymbolsOpen} onClick={() => setMSymbolsOpen(o => !o)}><span className="m-tile-glyph">&amp;</span>Symbol</button>
+                                <button className="m-tile" onClick={insertComment}><MessageSquarePlus size={21} />Comment</button>
+                              </div>
+                              {mSymbolsOpen && (
+                                <div className="m-swatches m-symbols">
+                                  {QUICK_SYMBOLS.map(sym => <button key={sym} className="m-symbol" onClick={() => insertSymbol(sym)} aria-label={`Insert ${sym}`}>{sym}</button>)}
+                                </div>
+                              )}
+                            </div>
+                            <div className="m-sec">
+                              <div className="m-label">Pages</div>
+                              <div className="m-grid-2">
+                                <button className="m-btn" onClick={addPage}><FilePlus2 size={17} /> New page</button>
+                                <button className="m-btn danger" onClick={() => deletePage(activePageIndex)} disabled={activePages.length <= 1}><Trash2 size={17} /> Delete page {activePageIndex + 1}</button>
+                              </div>
+                            </div>
+                            <details className="m-more">
+                              <summary>More: contents, footnotes, mail merge</summary>
+                              <div className="m-grid-4">
+                                <button className="m-tile" onClick={insertTOC}><ListTree size={21} />Contents</button>
+                                <button className="m-tile" onClick={insertFootnote}><StickyNote size={21} />Footnote</button>
+                                <button className="m-tile" onClick={insertMergeField}><Users size={21} />Field</button>
+                                <button className="m-tile" onClick={finishMerge}><Send size={21} />Merge</button>
+                              </div>
+                            </details>
+                          </>
+                        )}
+
+                        {mSheetTab === 'Page' && (
+                          <>
+                            <div className="m-sec">
+                              <div className="m-label">Margins</div>
+                              <div className="m-seg" role="group" aria-label="Margins">
+                                {MARGIN_OPTIONS.map(m => (
+                                  <button key={m.id} className={(active.margins || 'normal') === m.id ? 'on' : undefined} aria-pressed={(active.margins || 'normal') === m.id} onClick={() => setMargins(m.id)}>{m.label}</button>
+                                ))}
+                              </div>
+                            </div>
+                            <div className="m-sec">
+                              <div className="m-label">Orientation</div>
+                              <div className="m-seg" role="group" aria-label="Orientation">
+                                <button className={active.orientation !== 'landscape' ? 'on' : undefined} aria-pressed={active.orientation !== 'landscape'} onClick={() => setOrientationTo('portrait')}><RectangleVertical size={16} /> Portrait</button>
+                                <button className={active.orientation === 'landscape' ? 'on' : undefined} aria-pressed={active.orientation === 'landscape'} onClick={() => setOrientationTo('landscape')}><RectangleHorizontal size={16} /> Landscape</button>
+                              </div>
+                            </div>
+                            <div className="m-sec">
+                              <div className="m-label">Columns</div>
+                              <div className="m-seg" role="group" aria-label="Columns">
+                                {[1, 2, 3].map(n => (
+                                  <button key={n} className={(active.columns || 1) === n ? 'on' : undefined} aria-pressed={(active.columns || 1) === n} onClick={() => setColumnCount(n)}>{n}</button>
+                                ))}
+                              </div>
+                            </div>
+                            <div className="m-sec">
+                              <div className="m-label">Page look</div>
+                              <div className="m-swatches">
+                                {ACCENT_COLORS.map(c => <button key={c} className={active.accentColor === c ? 'm-sw on' : 'm-sw'} style={{ background: c }} aria-label={`Accent colour ${c}`} aria-pressed={active.accentColor === c} onClick={() => setAccentColor(c)} />)}
+                                {active.accentColor && <button className="m-sw m-sw-none" aria-label="Reset accent colour" onClick={() => setAccentColor(null)}><Eraser size={16} /></button>}
+                              </div>
+                              <div className="m-grid-2">
+                                <button className="m-btn" onClick={cyclePageBorder}><Square size={16} /> Border: {active.pageBorder === 'none' || !active.pageBorder ? 'none' : active.pageBorder}</button>
+                                <button className={active.watermark ? 'm-btn on' : 'm-btn'} onClick={setWatermarkText}><Type size={16} /> {active.watermark ? 'Watermark on' : 'Watermark'}</button>
+                                {theme === 'diary' && <button className="m-btn" onClick={() => setPhotoPickerOpen(o => !o)}><ImageIcon size={16} /> Cover photo</button>}
+                              </div>
+                            </div>
+                          </>
+                        )}
+                      </div>
+                    </div>
+                  )}
+
+                  {!readingView && !active.locked && (
+                    <div className="m-format" role="toolbar" aria-label="Quick formatting">
+                      <div className="m-format-history">
+                        <button onMouseDown={(e) => e.preventDefault()} onClick={() => exec('undo')} disabled={!canUndo} aria-label="Undo"><Undo2 size={21} /></button>
+                        <button onMouseDown={(e) => e.preventDefault()} onClick={() => exec('redo')} disabled={!canRedo} aria-label="Redo"><Redo2 size={21} /></button>
+                      </div>
+                      <div className="m-format-scroll">
+                        <button className={fmt.bold ? 'on' : undefined} aria-pressed={!!fmt.bold} onMouseDown={(e) => e.preventDefault()} onClick={() => exec('bold')} aria-label="Bold"><Bold size={20} strokeWidth={2.6} /></button>
+                        <button className={fmt.italic ? 'on' : undefined} aria-pressed={!!fmt.italic} onMouseDown={(e) => e.preventDefault()} onClick={() => exec('italic')} aria-label="Italic"><Italic size={20} /></button>
+                        <button className={fmt.underline ? 'on' : undefined} aria-pressed={!!fmt.underline} onMouseDown={(e) => e.preventDefault()} onClick={() => exec('underline')} aria-label="Underline"><Underline size={20} /></button>
+                        <button className={fmt.ul ? 'on' : undefined} aria-pressed={!!fmt.ul} onMouseDown={(e) => e.preventDefault()} onClick={() => exec('insertUnorderedList')} aria-label="Bulleted list"><List size={21} /></button>
+                        <label className="m-format-color" aria-label="Highlight colour" onMouseDown={(e) => e.preventDefault()}>
+                          <Highlighter size={19} />
+                          <span className="m-format-swatch" style={{ background: hlColor }} />
+                          <input type="color" value={hlColor} onChange={(e) => { setHlColor(e.target.value); exec('hiliteColor', e.target.value) }} />
+                        </label>
+                      </div>
+                      <button className={mobileRibbon ? 'm-format-expand m-format-pill on' : 'm-format-expand m-format-pill'} onClick={() => { setMobileRibbon(o => !o); setMobileMore(false); setMobileFind(false) }} aria-label="Formatting options" aria-expanded={mobileRibbon} aria-controls="m-sheet" title="Formatting options"><span className="m-format-aa">Aa</span>{mobileRibbon ? <ChevronDown size={16} /> : <ChevronUp size={16} />}</button>
+                    </div>
+                  )}
+                </div>
+              )}
+
+              {/* always mounted so Import and Insert Picture work from the editor as well as the home screen */}
+              <input ref={importInputRef} type="file" accept=".txt,.md,.html,.docx" hidden onChange={handleImport} />
+              <input ref={imageInputRef} type="file" accept="image/*" hidden onChange={handlePicture} />
+
+              {dialog && (
+                <div className="dlg-backdrop" onMouseDown={(e) => { if (e.target === e.currentTarget) closeDialog(dialog.kind === 'confirm' ? false : null) }}>
+                  <form
+                    className="dlg"
+                    role={dialog.kind === 'confirm' ? 'alertdialog' : 'dialog'}
+                    aria-modal="true"
+                    aria-labelledby="dlg-title"
+                    onSubmit={(e) => { e.preventDefault(); closeDialog(dialog.kind === 'confirm' ? true : dialog.values) }}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Escape') { e.stopPropagation(); closeDialog(dialog.kind === 'confirm' ? false : null) }
+                      else if (e.key === 'Enter' && (e.ctrlKey || e.metaKey) && dialog.kind !== 'confirm') { e.preventDefault(); closeDialog(dialog.values) }
+                    }}
+                  >
+                    <h2 id="dlg-title" className="dlg-title">{dialog.title}</h2>
+                    {dialog.message && <p className="dlg-message">{dialog.message}</p>}
+                    {(dialog.fields || []).map((f, i) => (
+                      <label key={i} className="dlg-field">
+                        {(dialog.fields.length > 1 || (f.label && f.label !== dialog.title)) && <span className="dlg-label">{f.label}</span>}
+                        {f.multiline ? (
+                          <textarea
+                            className="dlg-input"
+                            rows={4}
+                            autoFocus={i === 0}
+                            value={dialog.values[i]}
+                            placeholder={f.placeholder}
+                            onChange={(e) => { const v = e.target.value; setDialog(d => ({ ...d, values: d.values.map((x, j) => (j === i ? v : x)) })) }}
+                          />
+                        ) : (
+                          <input
+                            className="dlg-input"
+                            autoFocus={i === 0}
+                            onFocus={(e) => { if (i === 0) e.target.select() }}
+                            value={dialog.values[i]}
+                            placeholder={f.placeholder}
+                            inputMode={f.inputMode}
+                            autoComplete="off"
+                            onChange={(e) => { const v = e.target.value; setDialog(d => ({ ...d, values: d.values.map((x, j) => (j === i ? v : x)) })) }}
+                          />
+                        )}
+                      </label>
+                    ))}
+                    <div className="dlg-actions">
+                      {dialog.cancelLabel !== null && <button type="button" className="dlg-btn" onClick={() => closeDialog(dialog.kind === 'confirm' ? false : null)}>{dialog.cancelLabel || 'Cancel'}</button>}
+                      <button type="submit" className={dialog.danger ? 'dlg-btn dlg-btn-danger' : 'dlg-btn dlg-btn-primary'} autoFocus={dialog.kind === 'confirm'}>{dialog.confirmLabel || 'OK'}</button>
+                    </div>
+                  </form>
+                </div>
+              )}
+            </div>
+          </div>
+        </div>
+      </div>
+    </>
+  )
+}
+
+const APP_CSS = `
+@import url('https://fonts.googleapis.com/css2?family=Caveat:wght@500;600;700&family=Inter:wght@400;450;500;550;600;700&family=Nunito:wght@400;500;600;700;800&family=Patrick+Hand&display=swap');
+
+:root {
+  --bg: #f5f6f8;
+  --panel: #ffffff;
+  --border: rgba(15, 23, 42, 0.08);
+  --border-strong: rgba(15, 23, 42, 0.15);
+  --text: #14161b;
+  --text-muted: rgba(20, 22, 27, 0.66);
+  --purple: #6366f1;
+  --purple-light: #4f46e5;
+  --cyan: #8b5cf6;
+  --paper: #ffffff;
+  --paper-text: #1b1d22;
+  --folder-1: #6366f1;
+  --folder-2: #38bdf8;
+  --folder-3: #a78bfa;
+  --folder-4: #22d3ee;
+  --folder-5: #8b5cf6;
+  --folder-6: #67e8f9;
+  --folder-7: #818cf8;
+  --folder-8: #5eead4;
+
+  /* semantic tokens used by the widget layer */
+  --accent: #4f46e5;
+  --accent-hover: #4338ca;
+  --accent-soft: rgba(79, 70, 229, 0.09);
+  --accent-soft-strong: rgba(79, 70, 229, 0.16);
+  --ring: rgba(99, 102, 241, 0.32);
+  --hover: rgba(15, 23, 42, 0.05);
+  --pressed: rgba(15, 23, 42, 0.09);
+  --field: #f3f4f7;
+  --danger: #e5484d;
+  --danger-soft: rgba(229, 72, 77, 0.1);
+  --success: #15803d;
+  --warning: #b45309;
+  --menu-bg: #ffffff;
+  --glass: rgba(255, 255, 255, 0.88);
+  --glass-text: #3b3f4a;
+  --bar-bg: #181a21;
+  --bar-text: #f3f4f8;
+  --shadow-sm: 0 1px 2px rgba(15, 23, 42, 0.06), 0 1px 1px rgba(15, 23, 42, 0.03);
+  --shadow-md: 0 6px 16px -2px rgba(15, 23, 42, 0.09), 0 2px 4px rgba(15, 23, 42, 0.05);
+  --shadow-lg: 0 16px 40px -8px rgba(15, 23, 42, 0.2), 0 4px 10px rgba(15, 23, 42, 0.07);
+  --r-sm: 8px;
+  --r-md: 10px;
+  --r-lg: 14px;
+
+  --font-app: 'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, 'Helvetica Neue', sans-serif;
+  --font-ui: var(--font-app);
+}
+
+.app-loading {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  height: 100dvh;
+  font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+  color: #eef1fb;
+  background: #0a1020;
+}
+
+/* ============ APP SHELL & LAYOUT SWITCHER ============ */
+.shell {
+  --safe-top: 0px;
+  --vb-bg: #ffffff; --vb-text: #14161b; --vb-muted: rgba(20, 22, 27, 0.62); --vb-border: rgba(15, 23, 42, 0.1);
+  --vb-seg: #eef0f5; --vb-accent: #4f46e5; --stage-bg: #e6e8ef; --bezel: #14161b;
+  position: relative; display: flex; flex-direction: column; height: 100%; min-height: 0; box-sizing: border-box; padding-top: env(safe-area-inset-top, 0px);
+  background: var(--stage-bg); font-family: 'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+}
+.shell.theme-dark { --vb-bg: #111729; --vb-text: #e9ecf8; --vb-muted: rgba(205, 212, 240, 0.68); --vb-border: rgba(148, 163, 255, 0.14); --vb-seg: rgba(255, 255, 255, 0.06); --vb-accent: #4558e6; --stage-bg: #060a15; --bezel: #1b2342; }
+.shell.theme-plaid { --vb-bg: #121830; --vb-text: #eef1fb; --vb-muted: rgba(222, 229, 255, 0.7); --vb-border: rgba(94, 129, 244, 0.32); --vb-seg: rgba(255, 255, 255, 0.07); --vb-accent: #4558e6; --stage-bg: #140d07; --bezel: #121830; }
+.shell.theme-diary { --vb-bg: #fffaf4; --vb-text: #5a3d36; --vb-muted: rgba(90, 61, 54, 0.78); --vb-border: rgba(107, 66, 58, 0.22); --vb-seg: rgba(107, 66, 58, 0.09); --vb-accent: #8f5a4a; --stage-bg: #55423f; --bezel: #3a2a27; font-family: 'Patrick Hand', Georgia, serif; }
+.shell.theme-diary .stage { background-image: radial-gradient(circle, rgba(242, 201, 205, 0.4) 2.6px, transparent 2.7px); background-size: 26px 26px; }
+
+.stage { flex: 1; min-height: 0; display: flex; align-items: stretch; justify-content: center; overflow: auto; }
+.device { position: relative; flex: 1 1 auto; min-width: 0; height: 100%; contain: layout; overflow: hidden; }
+.device.is-desktop { min-width: min(100%, 1000px); }
+.shell.is-framed .stage { align-items: center; padding: 16px; box-sizing: border-box; }
+.shell.is-framed .device {
+  flex: none; width: 390px; max-width: 100%; height: min(844px, 100%); box-sizing: border-box;
+  border: 10px solid var(--bezel); border-radius: 44px; overflow: hidden;
+  box-shadow: 0 30px 70px -20px rgba(0, 0, 0, 0.55), 0 0 0 1px rgba(255, 255, 255, 0.06);
+}
+
+/* ============ DARK THEME ============
+   Deep navy backdrop with a calm indigo accent. Flat surfaces, hairline
+   borders and soft shadows instead of glow, so the widgets read as crisp
+   and modern. Widget colours come from the shared tokens below. */
+.app.dark {
+  --bg: #0a0f1e;
+  --panel: #111729;
+  --border: rgba(148, 163, 255, 0.1);
+  --border-strong: rgba(148, 163, 255, 0.2);
+  --text: #e9ecf8;
+  --text-muted: rgba(205, 212, 240, 0.68);
+  --purple: #5b6cf2;
+  --purple-light: #a5b2ff;
+  --cyan: #7aa7ff;
+  --paper: #0e1426;
+  --paper-text: #e9ecf8;
+  --folder-1: #6674f5;
+  --folder-2: #5b9dff;
+  --folder-3: #a78bfa;
+  --folder-4: #38bdf8;
+  --folder-5: #8b7cf8;
+  --folder-6: #7dd3fc;
+  --folder-7: #818cf8;
+  --folder-8: #5eead4;
+  color-scheme: dark;
+  background: radial-gradient(circle at 12% -10%, rgba(91, 108, 242, 0.13), transparent 42%), #0a0f1e;
+}
+
+/* tokens shared by the two dark-based themes */
+.app.dark,
+.app.plaid {
+  --accent: #4558e6;
+  --accent-hover: #5668ee;
+  --accent-soft: rgba(110, 128, 255, 0.14);
+  --accent-soft-strong: rgba(110, 128, 255, 0.24);
+  --ring: rgba(122, 140, 255, 0.45);
+  --hover: rgba(255, 255, 255, 0.06);
+  --pressed: rgba(255, 255, 255, 0.1);
+  --field: rgba(255, 255, 255, 0.05);
+  --danger: #ff7076;
+  --danger-soft: rgba(255, 112, 118, 0.14);
+  --success: #4ade9f;
+  --warning: #fbbf24;
+  --menu-bg: #161d35;
+  --glass: rgba(12, 17, 33, 0.8);
+  --glass-text: #dfe3f5;
+  --bar-bg: #1b2342;
+  --bar-text: #eef1fb;
+  --shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.4);
+  --shadow-md: 0 8px 20px -4px rgba(0, 0, 0, 0.5), 0 2px 4px rgba(0, 0, 0, 0.3);
+  --shadow-lg: 0 20px 48px -8px rgba(0, 0, 0, 0.65), 0 4px 10px rgba(0, 0, 0, 0.35);
+}
+
+.app.dark .home-main { background: transparent; }
+.app.dark .note-card-thumb,
+.app.plaid .note-card-thumb { background: var(--paper); }
+.app.dark .note-card-snippet,
+.app.plaid .note-card-snippet { color: rgba(238, 241, 251, 0.66); }
+
+/* ============ DIARY THEME ============ */
+.app.diary {
+  --bg: #fdf3ec;
+  --panel: #fffaf4;
+  --border: rgba(107, 66, 58, 0.16);
+  --border-strong: rgba(107, 66, 58, 0.32);
+  --text: #5a3d36;
+  --text-muted: rgba(90, 61, 54, 0.82);
+  --purple: #a97c73;
+  --purple-light: #6b3f31;
+  --cyan: #eeacae;
+  --paper: #fffaf4;
+  --paper-text: #4a322c;
+  --folder-1: #c17767;
+  --folder-2: #d99a8c;
+  --folder-3: #b98b73;
+  --folder-4: #8a9a6b;
+  --folder-5: #c9a66b;
+  --folder-6: #a97c9b;
+  --folder-7: #7ea89f;
+  --folder-8: #cf9fae;
+  --accent: #8f5a4a;
+  --accent-hover: #7a4a3c;
+  --accent-soft: rgba(176, 122, 110, 0.16);
+  --accent-soft-strong: rgba(176, 122, 110, 0.26);
+  --ring: rgba(176, 122, 110, 0.35);
+  --hover: rgba(107, 66, 58, 0.08);
+  --pressed: rgba(107, 66, 58, 0.14);
+  --field: rgba(107, 66, 58, 0.06);
+  --danger: #c4524f;
+  --danger-soft: rgba(196, 82, 79, 0.12);
+  --success: #5f8f5a;
+  --warning: #c28a2c;
+  --menu-bg: #fffaf4;
+  --glass: rgba(255, 250, 244, 0.92);
+  --glass-text: #5a3d36;
+  --bar-bg: #5a3d36;
+  --bar-text: #fdf3ec;
+  --shadow-sm: 0 1px 2px rgba(90, 50, 40, 0.12);
+  --shadow-md: 0 6px 16px -2px rgba(90, 50, 40, 0.2), 0 2px 4px rgba(90, 50, 40, 0.1);
+  --shadow-lg: 0 16px 40px -8px rgba(60, 30, 25, 0.38), 0 4px 10px rgba(60, 30, 25, 0.15);
+  --font-hand: 'Caveat', 'Patrick Hand', cursive;
+  --font-app: 'Patrick Hand', Georgia, serif;
+  --font-ui: 'Patrick Hand', Georgia, serif;
+  background-color: #55423f;
+  background-image: radial-gradient(circle, rgba(242, 201, 205, 0.4) 2.6px, transparent 2.7px);
+  background-size: 26px 26px;
+}
+
+.app.diary .home-title,
+.app.diary .fab-label,
+.app.diary .rail-profile-name,
+.app.diary .word-topbar-title {
+  font-family: var(--font-hand);
+}
+.app.diary .home-title { font-size: 34px; font-weight: 700; }
+.app.diary .fab-label { font-size: 16px; }
+.app.diary .rail-nav-label,
+.app.diary .rail-profile-sub,
+.app.diary .folder-rename-input,
+.app.diary .breadcrumb,
+.app.diary .kebab-dropdown button,
+.app.diary .card-submenu button,
+.app.diary .selection-action,
+.app.diary .topbar-btn,
+.app.diary .search-bar input {
+  font-family: var(--font-hand);
+  font-size: 15.5px;
+}
+
+.app.diary .home-main {
+  background: transparent;
+  border: none;
+  border-radius: 0;
+  padding: 18px 22px 22px;
+}
+
+.app.diary .home-title,
+.app.diary .breadcrumb,
+.app.diary .sort-label,
+.app.diary .sort-dir,
+.app.diary .sort-divider,
+.app.diary .empty-state {
+  color: #fdf3ec;
+}
+.app.diary .breadcrumb-current,
+.app.diary .sort-label:hover,
+.app.diary .sort-dir:hover,
+.app.diary .breadcrumb-link:hover { color: #ffffff; }
+.app.diary .breadcrumb-link { color: rgba(253, 243, 236, 0.75); }
+.app.diary .note-card-caption { color: #fdf3ec; font-family: var(--font-hand); font-size: 16px; }
+.app.diary .note-card-date { color: rgba(253, 243, 236, 0.62); font-family: var(--font-hand); font-size: 13px; }
+.app.diary .note-card-snippet { color: #5a3d36; font-family: var(--font-hand); font-size: 13.5px; line-height: 1.5; }
+
+.app.diary .note-card-thumb {
+  position: relative;
+  background:
+    linear-gradient(#fffaf4 0 0) padding-box,
+    repeating-linear-gradient(
+      to bottom,
+      transparent 0,
+      transparent 22px,
+      rgba(169, 124, 115, 0.18) 22px,
+      rgba(169, 124, 115, 0.18) 23px
+    );
+  background-color: #fffaf4;
+  border: 1px solid rgba(107, 66, 58, 0.18);
+  border-radius: 3px 14px 14px 3px;
+  box-shadow: 0 8px 16px rgba(60, 35, 30, 0.22);
+  transform: rotate(var(--tilt, -1.4deg));
+  transition: transform 0.15s ease, border-color 0.15s ease, box-shadow 0.15s ease;
+}
+.app.diary .card-grid .swipe-wrap:nth-child(3n) .note-card { --tilt: 1.6deg; }
+.app.diary .card-grid .swipe-wrap:nth-child(3n+1) .note-card { --tilt: -1.8deg; }
+.app.diary .card-grid .swipe-wrap:nth-child(3n+2) .note-card { --tilt: 0.8deg; }
+.app.diary .note-card:hover .note-card-thumb,
+.app.diary .note-card.selected .note-card-thumb {
+  transform: rotate(0deg) scale(1.02);
+  box-shadow: 0 12px 22px rgba(60, 35, 30, 0.3);
+}
+.app.diary .note-card-thumb::before {
+  content: '';
+  position: absolute;
+  top: -7px;
+  left: 50%;
+  width: 40px;
+  height: 18px;
+  transform: translateX(-50%) rotate(-3deg);
+  background: rgba(253, 243, 236, 0.8);
+  border: 1px solid rgba(90, 61, 54, 0.12);
+  box-shadow: 0 2px 4px rgba(60, 35, 30, 0.18);
+  z-index: 2;
+  pointer-events: none;
+}
+.app.diary .card-grid.list .note-card-thumb { transform: none; }
+.app.diary .card-grid.list .note-card-thumb::before { display: none; }
+
+.app.diary .canvas-title { font-family: var(--font-hand); font-size: 38px; }
+.app.diary .canvas-status { font-family: var(--font-hand); font-size: 15px; }
+.app.diary .empty-state { font-family: var(--font-hand); font-size: 17px; }
+
+/* page-meta and canvas-status sit on the dark dotted backdrop (not the
+   cream page), so they need light text instead of the muted brown used
+   everywhere else in this theme */
+.app.diary .page-meta,
+.app.diary .canvas-status,
+.app.diary .canvas-status-btn,
+.app.diary .zoom-btn,
+.app.diary .zoom-label,
+.app.diary .new-page-btn {
+  color: rgba(253, 243, 236, 0.8);
+}
+.app.diary .canvas-status-sep { background: rgba(253, 243, 236, 0.3); }
+.app.diary .canvas-status-btn:hover,
+.app.diary .zoom-btn:hover {
+  background: rgba(238, 172, 174, 0.22);
+  color: #fdf3ec;
+}
+.app.diary .canvas-status-btn.active {
+  background: rgba(238, 172, 174, 0.32);
+  color: #fdf3ec;
+}
+.app.diary .new-page-btn {
+  border-color: rgba(253, 243, 236, 0.35);
+}
+.app.diary .new-page-btn:hover {
+  color: #fdf3ec;
+  border-color: rgba(238, 172, 174, 0.6);
+  background: rgba(169, 124, 115, 0.22);
+}
+.app.diary .page-remove-btn { color: rgba(253, 243, 236, 0.65); }
+.app.diary .page-remove-btn:hover { color: #ff9a9a; background: rgba(239, 68, 68, 0.2); }
+
+.app.diary .editor-layout {
+  background-color: #55423f;
+  background-image: radial-gradient(circle, rgba(242, 201, 205, 0.4) 2.6px, transparent 2.7px);
+  background-size: 26px 26px;
+}
+
+.app.diary .canvas { background: transparent; }
+
+.app.diary .canvas-page {
+  position: relative;
+  background: var(--paper);
+  border: 1px solid var(--border);
+  border-radius: 4px 26px 26px 4px;
+  padding: 40px 44px 40px 76px;
+  box-shadow: 0 14px 34px rgba(60, 35, 30, 0.28);
+}
+
+.app.diary .canvas-page::before {
+  content: '';
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: 28px;
+  width: 12px;
+  background-image: radial-gradient(circle, rgba(90, 61, 54, 0.35) 5px, transparent 5.4px);
+  background-size: 12px 34px;
+  background-position: 0 18px;
+  background-repeat: repeat-y;
+}
+
+.app.diary .canvas-page::after {
+  content: '';
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: 54px;
+  width: 1px;
+  background: var(--border-strong);
+}
+
+.diary-photo-wrap {
+  position: absolute;
+  top: -14px;
+  right: 22px;
+  z-index: 4;
+}
+
+.diary-photo {
+  position: relative;
+  display: block;
+  border: none;
+  padding: 0;
+  background: none;
+  cursor: pointer;
+  transform: rotate(6deg);
+  transition: transform 0.15s ease;
+}
+.diary-photo:hover { transform: rotate(6deg) scale(1.03); }
+
+.diary-photo img {
+  display: block;
+  width: 92px;
+  height: 92px;
+  object-fit: cover;
+  border-radius: 6px;
+  box-shadow: 0 10px 20px rgba(60, 35, 30, 0.35);
+}
+
+.diary-photo-tape {
+  position: absolute;
+  top: -12px;
+  left: 50%;
+  width: 46px;
+  height: 22px;
+  transform: translateX(-50%) rotate(-4deg);
+  background: rgba(253, 243, 236, 0.75);
+  border: 1px solid rgba(90, 61, 54, 0.12);
+  box-shadow: 0 2px 4px rgba(60, 35, 30, 0.15);
+  z-index: 5;
+}
+
+.diary-photo-menu {
+  position: absolute;
+  top: 100px;
+  right: 0;
+  display: flex;
+  gap: 8px;
+  padding: 8px;
+  background: var(--panel);
+  border: 1px solid var(--border-strong);
+  border-radius: 12px;
+  box-shadow: 0 10px 24px rgba(0,0,0,0.3);
+  z-index: 6;
+}
+
+.diary-photo-option {
+  border: 2px solid transparent;
+  border-radius: 8px;
+  padding: 0;
+  cursor: pointer;
+  overflow: hidden;
+  width: 48px;
+  height: 48px;
+  background: none;
+}
+.diary-photo-option img { width: 100%; height: 100%; object-fit: cover; display: block; }
+.diary-photo-option.on { border-color: var(--purple); }
+.diary-photo-option:hover { border-color: var(--purple-light); }
+
+.app.diary .rail,
+.app.diary .word-topbar,
+.app.diary .word-ribbon {
+  background: var(--panel);
+}
+
+.app.diary .rail::before {
+  content: '';
+  position: absolute;
+  top: -6px;
+  right: 26px;
+  width: 14px;
+  height: 34px;
+  background: linear-gradient(180deg, #a97c73, #c2948a);
+  clip-path: polygon(0 0, 100% 0, 100% 100%, 50% 78%, 0 100%);
+  box-shadow: 0 3px 6px rgba(60, 35, 30, 0.25);
+  z-index: 5;
+}
+
+.app.diary .theme-toggle,
+.app.diary .rail-nav-item.active,
+.app.diary .folder-add-btn,
+.app.diary .topbar-btn.active {
+  background: rgba(169, 124, 115, 0.16);
+}
+.app.diary .theme-toggle:hover,
+.app.diary .rail-edge-toggle:hover,
+.app.diary .folder-add-btn:hover,
+.app.diary .note-card-select:hover,
+.app.diary .ribbon-btn:active {
+  background: rgba(169, 124, 115, 0.26);
+}
+.app.diary .rail-edge-toggle:hover,
+.app.diary .topbar-btn.active,
+.app.diary .note-card-select:hover {
+  border-color: rgba(169, 124, 115, 0.45);
+}
+.app.diary .rail-profile:hover,
+.app.diary .rail-nav-item:hover,
+.app.diary .folder-row-actions button:hover {
+  background: rgba(169, 124, 115, 0.12);
+}
+.app.diary .rail-profile:hover { border-color: rgba(169, 124, 115, 0.3); }
+.app.diary .folder-row-actions button:hover { color: var(--text); }
+.app.diary .topbar-btn.primary {
+  box-shadow: 0 8px 22px rgba(169, 124, 115, 0.45);
+}
+.app.diary .fab-new-note {
+  background: rgba(90, 61, 54, 0.45);
+  border-color: rgba(238, 172, 174, 0.6);
+  color: #fdf3ec;
+  box-shadow: 0 8px 22px rgba(60, 35, 30, 0.35);
+}
+.app.diary .fab-new-note:hover { background: rgba(90, 61, 54, 0.6); }
+.app.diary .word-ribbon-tab.active {
+  color: #7a4c40;
+  border-bottom-color: #a97c73;
+}
+.app.diary .word-ribbon-tab-file {
+  background: var(--accent);
+}
+.app.diary .word-ribbon-tab-file:hover { background: var(--accent-hover); }
+.app.diary .word-share-btn,
+.app.diary .word-topbar-avatar {
+  background: var(--accent);
+}
+.app.diary .style-swatch-preview { color: var(--purple-light); }
+.app.diary .style-swatch:hover { border-color: #c2948a; }
+.app.diary .kebab-dropdown,
+.app.diary .card-submenu {
+  background: var(--panel);
+  color: var(--text);
+  border-color: var(--border-strong);
+}
+.app.diary .kebab-dropdown button:hover,
+.app.diary .card-submenu button:hover {
+  background: rgba(169, 124, 115, 0.14);
+}
+.app.diary .selection-topbar {
+  background: #4a322c;
+}
+.app.diary .selection-action:hover { color: #f2c9cd; }
+
+/* ============ PLAID THEME ============ */
+.app.plaid {
+  --bg: #1b120a;
+  --panel: rgba(17, 23, 46, 0.6);
+  --border: rgba(94, 129, 244, 0.32);
+  --border-strong: rgba(94, 129, 244, 0.55);
+  --text: #eef1fb;
+  --text-muted: rgba(222, 229, 255, 0.7);
+  --purple: #4a63e7;
+  --purple-light: #a9b8ff;
+  --cyan: #7c98ff;
+  --paper: #07090f;
+  --paper-text: #eef1fb;
+  --folder-1: #3b5bdb;
+  --folder-2: #5473e8;
+  --folder-3: #7c98ff;
+  --folder-4: #4d6fe0;
+  --folder-5: #6e8ef2;
+  --folder-6: #8aa4ff;
+  --folder-7: #2f4bc4;
+  --folder-8: #9db3ff;
+  color-scheme: dark;
+  background-color: #1b120a;
+  background-image:
+    repeating-linear-gradient(90deg, rgba(255, 197, 138, 0.09) 0px, rgba(255, 197, 138, 0.09) 3px, transparent 3px, transparent 44px),
+    repeating-linear-gradient(0deg, rgba(255, 197, 138, 0.09) 0px, rgba(255, 197, 138, 0.09) 3px, transparent 3px, transparent 44px),
+    repeating-linear-gradient(90deg, rgba(107, 62, 26, 0.55) 0px, rgba(107, 62, 26, 0.55) 42px, rgba(46, 26, 12, 0.55) 42px, rgba(46, 26, 12, 0.55) 84px),
+    repeating-linear-gradient(45deg, rgba(0, 0, 0, 0.16) 0px, rgba(0, 0, 0, 0.16) 1px, transparent 1px, transparent 5px);
+}
+
+.app.plaid .rail,
+.app.plaid .word-topbar,
+.app.plaid .word-ribbon {
+  background: var(--panel);
+  backdrop-filter: blur(10px);
+  -webkit-backdrop-filter: blur(10px);
+}
+
+.app.plaid .rail { border-color: var(--border-strong); }
+
+.app.plaid .home-main,
+.app.plaid .canvas { background: transparent; }
+
+.app.plaid .editor-layout {
+  background-color: #1b120a;
+  background-image:
+    repeating-linear-gradient(90deg, rgba(255, 197, 138, 0.09) 0px, rgba(255, 197, 138, 0.09) 3px, transparent 3px, transparent 44px),
+    repeating-linear-gradient(0deg, rgba(255, 197, 138, 0.09) 0px, rgba(255, 197, 138, 0.09) 3px, transparent 3px, transparent 44px),
+    repeating-linear-gradient(90deg, rgba(107, 62, 26, 0.55) 0px, rgba(107, 62, 26, 0.55) 42px, rgba(46, 26, 12, 0.55) 42px, rgba(46, 26, 12, 0.55) 84px),
+    repeating-linear-gradient(45deg, rgba(0, 0, 0, 0.16) 0px, rgba(0, 0, 0, 0.16) 1px, transparent 1px, transparent 5px);
+}
+
+.app.plaid .kebab-dropdown,
+.app.plaid .card-submenu { background: var(--menu-bg); }
+
+* { box-sizing: border-box; }
+html, body { margin: 0; background: #ffffff; }
+body { color: var(--text); }
+html:has(.app.dark), body:has(.app.dark) { background: #0a0f1e; }
+
+.app {
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+  font-family: var(--font-app);
+  background: var(--bg);
+}
+
+.home-layout { display: flex; flex: 1; min-height: 0; padding: 16px; gap: 16px; }
+
+.rail {
+  width: 220px;
+  flex-shrink: 0;
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  padding: 18px 12px;
+  background: var(--panel);
+  border: 1px solid var(--border);
+  border-radius: 24px;
+  overflow: visible;
+  box-shadow: 0 2px 10px rgba(0,0,0,0.05);
+  transition: width 0.18s ease;
+}
+
+.rail-scroll {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-height: 0;
+  flex: 1;
+  overflow-y: auto;
+}
+
+.rail.collapsed { width: 64px; }
+.rail.collapsed .rail-nav-label,
+.rail.collapsed .rail-nav-count,
+.rail.collapsed .rail-nav-caret { display: none; }
+.rail.collapsed .rail-nav-item { justify-content: center; padding: 0; }
+.rail.collapsed .folder-item { display: none; }
+
+.theme-toggle {
+  background: rgba(100,108,255,0.08);
+  margin-bottom: 4px;
+}
+.theme-toggle:hover { background: rgba(100,108,255,0.16); }
+.theme-toggle .rail-nav-icon { color: var(--purple-light); font-size: 13px; }
+
+.rail-profile-wrap { position: relative; width: 100%; margin-bottom: 10px; }
+
+.rail-profile {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+  padding: 8px;
+  border: 1px solid transparent;
+  border-radius: 14px;
+  background: transparent;
+  cursor: pointer;
+  font-family: inherit;
+  text-align: left;
+}
+
+.rail-profile:hover { background: rgba(120,120,120,0.1); border-color: var(--border); }
+
+.rail-avatar {
+  width: 32px;
+  height: 32px;
+  flex-shrink: 0;
+  border-radius: 50%;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 12px;
+  font-weight: 700;
+  color: #fff;
+  background: linear-gradient(135deg, var(--purple), var(--cyan));
+  box-shadow: 0 0 0 2px var(--panel), 0 0 0 3px var(--border-strong);
+}
+
+.rail-profile-info {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  line-height: 1.25;
+}
+
+.rail-profile-name {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.rail-profile-sub {
+  font-size: 11px;
+  color: var(--text-muted);
+}
+
+.rail-profile-caret { font-size: 11px; color: var(--text-muted); flex-shrink: 0; }
+
+.rail.collapsed .rail-profile-info,
+.rail.collapsed .rail-profile-caret { display: none; }
+.rail.collapsed .rail-profile { justify-content: center; padding: 6px; }
+
+.rail-profile-dropdown {
+  top: 48px;
+  left: 0;
+  right: auto;
+  width: 100%;
+  min-width: 0;
+}
+
+.rail-nav {
+  width: 100%;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.rail-nav-item {
+  display: flex;
+  align-items: center;
+  gap: 11px;
+  width: 100%;
+  height: 36px;
+  padding: 0 10px;
+  border: none;
+  border-radius: 10px;
+  background: transparent;
+  color: var(--text);
+  font-size: 13px;
+  text-align: left;
+  cursor: pointer;
+  font-family: inherit;
+  transition: background 0.12s ease, color 0.12s ease;
+}
+
+.rail-nav-item:hover { background: rgba(120,120,120,0.1); }
+.rail-nav-item.active { background: rgba(100,108,255,0.16); color: var(--purple-light); }
+
+.rail-nav-icon {
+  width: 18px;
+  flex-shrink: 0;
+  text-align: center;
+  font-size: 14px;
+  color: var(--text-muted);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.rail-nav-item.active .rail-nav-icon { color: var(--purple-light); }
+
+.rail-nav-label {
+  flex: 1;
+  min-width: 0;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.rail-nav-count {
+  font-size: 12px;
+  color: var(--text-muted);
+  font-family: var(--font-ui);
+  flex-shrink: 0;
+}
+
+.rail-nav-caret {
+  font-size: 11px;
+  color: var(--text-muted);
+  flex-shrink: 0;
+  width: 12px;
+  text-align: center;
+}
+
+.rail-nav-divider {
+  height: 1px;
+  background: var(--border);
+  margin: 8px 6px;
+}
+
+.folder-item { padding-left: 14px; height: 32px; position: relative; }
+.folder-item .rail-nav-label { font-size: 12.5px; }
+
+.folder-row-actions {
+  display: none;
+  align-items: center;
+  gap: 2px;
+  flex-shrink: 0;
+}
+
+.folder-item:hover .folder-row-actions { display: flex; }
+.folder-item:hover .rail-nav-count { display: none; }
+
+.folder-row-actions button {
+  width: 20px;
+  height: 20px;
+  border: none;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--text-muted);
+  font-size: 11px;
+  cursor: pointer;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+.folder-row-actions button:hover { background: rgba(120,120,120,0.18); color: var(--text); }
+
+.folder-item-editing { cursor: default; }
+.folder-rename-input {
+  flex: 1;
+  min-width: 0;
+  border: 1px solid var(--purple-light);
+  border-radius: 6px;
+  background: var(--bg);
+  color: var(--text);
+  font-size: 12.5px;
+  padding: 3px 6px;
+  outline: none;
+  font-family: inherit;
+}
+
+.folders-header {
+  display: flex;
+  align-items: center;
+  cursor: pointer;
+}
+
+.folder-add-btn {
+  width: 18px;
+  height: 18px;
+  border: none;
+  border-radius: 6px;
+  background: rgba(100,108,255,0.16);
+  color: var(--purple-light);
+  font-size: 13px;
+  line-height: 1;
+  cursor: pointer;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  margin-right: 4px;
+}
+.folder-add-btn:hover { background: rgba(100,108,255,0.28); }
+.rail.collapsed .folder-add-btn { display: none; }
+
+.rail-edge-toggle {
+  position: absolute;
+  top: 50%;
+  right: -13px;
+  transform: translateY(-50%);
+  width: 26px;
+  height: 26px;
+  border: 1px solid var(--border-strong);
+  border-radius: 50%;
+  background: var(--panel);
+  color: var(--text-muted);
+  cursor: pointer;
+  font-size: 13px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  z-index: 6;
+  box-shadow: 0 2px 6px rgba(0,0,0,0.15);
+}
+.rail-edge-toggle:hover { color: var(--text); background: rgba(100,108,255,0.16); border-color: rgba(100,108,255,0.4); }
+.rail-edge-toggle.collapsed { right: -13px; }
+
+.home-main {
+  position: relative;
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  padding: 8px 20px 20px;
+  overflow-y: auto;
+}
+
+.fab-new-note {
+  position: fixed;
+  bottom: 88px;
+  right: 18px;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 13px 22px;
+  border: 1px solid rgba(100,108,255,0.5);
+  border-radius: 26px;
+  background: rgba(100,108,255,0.22);
+  backdrop-filter: blur(14px);
+  -webkit-backdrop-filter: blur(14px);
+  color: var(--purple-light);
+  font-size: 14px;
+  font-weight: 600;
+  cursor: pointer;
+  box-shadow: 0 8px 22px rgba(100,108,255,0.22);
+  z-index: 15;
+  transition: filter 0.12s ease, transform 0.12s ease, background 0.12s ease;
+}
+.fab-new-note:hover { background: rgba(100,108,255,0.32); transform: translateY(-1px); }
+.fab-icon { font-size: 14px; display: flex; align-items: center; }
+
+.home-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  flex-wrap: wrap;
+  margin-bottom: 10px;
+}
+
+.home-title {
+  font-size: 28px;
+  font-weight: 700;
+  margin: 0;
+  flex-shrink: 0;
+  color: var(--text);
+}
+
+.home-header-actions {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.topbar-btn {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 8px 14px;
+  border: 1px solid var(--border-strong);
+  border-radius: 18px;
+  background: var(--panel);
+  color: var(--text);
+  font-size: 13px;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background 0.12s ease;
+}
+
+.topbar-btn:hover { background: rgba(120,120,120,0.12); }
+.topbar-btn.active { background: rgba(100,108,255,0.16); border-color: rgba(100,108,255,0.4); color: var(--purple-light); }
+.topbar-btn.primary {
+  background: linear-gradient(135deg, var(--purple), var(--cyan));
+  border-color: transparent;
+  color: #fff;
+  font-weight: 600;
+  box-shadow: 0 4px 14px rgba(100,108,255,0.35);
+}
+
+.topbar-icon { font-size: 13px; display: flex; align-items: center; }
+
+.search-bar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 200px;
+  padding: 8px 14px;
+  border: 1px solid var(--border-strong);
+  border-radius: 18px;
+  background: var(--panel);
+}
+
+.search-bar input {
+  flex: 1;
+  border: none;
+  outline: none;
+  background: transparent;
+  color: var(--text);
+  font-size: 13px;
+}
+
+.search-icon { color: var(--text-muted); display: flex; align-items: center; }
+
+.kebab-wrap { position: relative; }
+.kebab-btn {
+  width: 34px;
+  height: 34px;
+  border: 1px solid var(--border-strong);
+  border-radius: 50%;
+  background: var(--panel);
+  color: var(--text);
+  font-size: 16px;
+  cursor: pointer;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+.kebab-btn:hover { background: rgba(120,120,120,0.12); }
+
+.kebab-dropdown {
+  position: absolute;
+  top: 42px;
+  right: 0;
+  z-index: 20;
+  min-width: 190px;
+  background: var(--panel);
+  border: 1px solid var(--border-strong);
+  border-radius: 10px;
+  box-shadow: 0 8px 20px rgba(0,0,0,0.3);
+  overflow: hidden;
+}
+
+.kebab-dropdown button {
+  display: block;
+  width: 100%;
+  text-align: left;
+  padding: 10px 14px;
+  border: none;
+  background: transparent;
+  color: var(--text);
+  font-size: 13px;
+  cursor: pointer;
+}
+.kebab-dropdown button:hover { background: rgba(120,120,120,0.12); }
+.kebab-dropdown button.danger { color: #ef4444; }
+.kebab-divider { height: 1px; background: var(--border); margin: 4px 0; }
+
+.breadcrumb {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 13px;
+  color: var(--text-muted);
+  margin-bottom: 18px;
+}
+
+.breadcrumb-icon { display: flex; align-items: center; }
+
+.breadcrumb-link {
+  border: none;
+  background: none;
+  color: var(--text-muted);
+  font-size: 13px;
+  cursor: pointer;
+  padding: 0;
+  font-family: inherit;
+}
+.breadcrumb-link:hover { color: var(--text); text-decoration: underline; }
+
+.breadcrumb-sep { color: var(--text-muted); }
+.breadcrumb-current { color: var(--text); }
+
+.sort-header {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 10px;
+  margin-bottom: 14px;
+}
+
+.sort-label {
+  border: none;
+  background: none;
+  color: var(--text-muted);
+  font-size: 12.5px;
+  font-family: var(--font-ui);
+  cursor: pointer;
+  padding: 0;
+}
+.sort-label:hover { color: var(--text); }
+
+.sort-divider { color: var(--border-strong); }
+
+.sort-dir {
+  border: none;
+  background: none;
+  color: var(--text-muted);
+  font-size: 13px;
+  cursor: pointer;
+  padding: 0 2px;
+}
+.sort-dir:hover { color: var(--text); }
+
+.empty-state {
+  padding: 60px 0;
+  text-align: center;
+  color: var(--text-muted);
+  font-size: 14px;
+}
+
+.card-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(190px, 1fr));
+  gap: 22px;
+}
+
+.card-grid.list {
+  grid-template-columns: 1fr;
+  gap: 8px;
+}
+
+.note-card {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  cursor: pointer;
+}
+
+.card-grid.list .note-card {
+  flex-direction: row;
+  align-items: center;
+  gap: 12px;
+  padding: 8px 12px;
+  border-radius: 10px;
+}
+
+.card-grid.list .note-card:hover { background: rgba(120,120,120,0.08); }
+.card-grid.list .note-card-thumb { width: 56px; aspect-ratio: 1; flex-shrink: 0; }
+.card-grid.list .note-card-date { display: none; }
+
+.note-card-thumb {
+  width: 100%;
+  aspect-ratio: 4 / 3;
+  border-radius: 14px;
+  border: 1px solid var(--border-strong);
+  background: var(--panel);
+  overflow: hidden;
+  padding: 10px;
+  box-shadow: 0 1px 3px rgba(0,0,0,0.04);
+  transition: border-color 0.15s ease, box-shadow 0.15s ease;
+}
+
+.note-card-snippet {
+  display: -webkit-box;
+  -webkit-line-clamp: 5;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+  font-size: 11.5px;
+  line-height: 1.4;
+  color: var(--text-muted);
+}
+
+.note-card:hover .note-card-thumb,
+.note-card.selected .note-card-thumb {
+  border-color: var(--note-accent, var(--purple));
+  box-shadow: 0 0 0 1px var(--note-accent, var(--purple));
+}
+
+.note-card-caption {
+  font-size: 13px;
+  color: var(--text);
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.caption-star { color: #fbbf24; font-size: 11px; display: flex; align-items: center; }
+
+.note-card-date {
+  font-size: 11px;
+  color: var(--text-muted);
+  font-family: var(--font-ui);
+}
+
+.card-grid.list .note-card-caption,
+.card-grid.list .note-card-date { text-align: left; }
+.card-grid.list .note-card-caption { flex: 1; }
+
+.note-card-star, .note-card-restore {
+  position: absolute;
+  top: 8px;
+  left: 8px;
+  width: 26px;
+  height: 26px;
+  border: none;
+  border-radius: 50%;
+  background: rgba(0,0,0,0.35);
+  color: rgba(255,255,255,0.6);
+  font-size: 14px;
+  cursor: pointer;
+  opacity: 0;
+  transition: opacity 0.12s ease;
+  z-index: 2;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.note-card:hover .note-card-star,
+.note-card-star.on,
+.note-card:hover .note-card-restore { opacity: 1; }
+.note-card-star.on { color: #fbbf24; }
+
+.note-card-delete {
+  position: absolute;
+  top: 8px;
+  right: 8px;
+  width: 26px;
+  height: 26px;
+  border: none;
+  border-radius: 50%;
+  background: rgba(0,0,0,0.35);
+  color: rgba(255,255,255,0.75);
+  font-size: 12px;
+  cursor: pointer;
+  opacity: 0;
+  transition: opacity 0.12s ease;
+  z-index: 2;
+}
+.note-card:hover .note-card-delete { opacity: 1; }
+.note-card-delete:hover { background: #ef4444; color: #fff; }
+
+.note-card-select {
+  position: absolute;
+  top: 8px;
+  right: 8px;
+  z-index: 3;
+  width: 26px;
+  height: 26px;
+  border: 2px solid rgba(255,255,255,0.55);
+  border-radius: 50%;
+  background: rgba(0,0,0,0.3);
+  cursor: pointer;
+  opacity: 0;
+  transition: opacity 0.12s ease, border-color 0.12s ease, background 0.12s ease;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+.note-card:hover .note-card-select { opacity: 1; }
+.note-card-select:hover { border-color: var(--purple-light); background: rgba(100,108,255,0.25); }
+.note-card-select-dot { width: 8px; height: 8px; border-radius: 50%; background: transparent; }
+
+.card-submenu {
+  position: absolute;
+  top: 0;
+  right: 100%;
+  margin-right: 4px;
+  min-width: 170px;
+  max-height: 220px;
+  overflow-y: auto;
+  background: var(--panel);
+  border: 1px solid var(--border-strong);
+  border-radius: 10px;
+  box-shadow: 0 10px 24px rgba(0,0,0,0.35);
+  padding: 4px;
+}
+
+.card-submenu button {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  text-align: left;
+  padding: 8px 10px;
+  border: none;
+  border-radius: 7px;
+  background: transparent;
+  color: var(--text);
+  font-size: 12.5px;
+  cursor: pointer;
+}
+.card-submenu button:hover { background: rgba(120,120,120,0.14); }
+.card-submenu button:disabled { opacity: 0.4; cursor: default; }
+.card-submenu button:disabled:hover { background: transparent; }
+
+.card-submenu-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  flex-shrink: 0;
+  box-shadow: 0 0 0 2px var(--panel);
+}
+
+.toast {
+  position: fixed;
+  bottom: 150px;
+  right: 20px;
+  padding: 10px 16px;
+  border-radius: 12px;
+  background: var(--text);
+  color: var(--bg);
+  font-size: 12.5px;
+  box-shadow: 0 8px 20px rgba(0,0,0,0.3);
+  z-index: 20;
+  animation: toast-in 0.15s ease;
+}
+@keyframes toast-in {
+  from { opacity: 0; transform: translateY(6px); }
+  to { opacity: 1; transform: translateY(0); }
+}
+
+.select-check {
+  position: absolute;
+  top: 8px;
+  left: 8px;
+  width: 22px;
+  height: 22px;
+  border-radius: 50%;
+  border: 2px solid var(--border-strong);
+  background: var(--panel);
+  color: #fff;
+  font-size: 12px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  z-index: 2;
+}
+
+.select-check.on { background: var(--purple); border-color: var(--purple); }
+
+.selection-topbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  margin-bottom: 10px;
+  padding: 10px 18px;
+  border-radius: 20px;
+  background: #0b0b0f;
+  color: #f4f4f6;
+  flex-wrap: wrap;
+}
+
+.app:not(.dark) .selection-topbar { background: #1a1a1f; }
+
+.selection-cancel {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  border: none;
+  background: transparent;
+  color: #f4f4f6;
+  font-size: 13px;
+  font-weight: 600;
+  cursor: pointer;
+  padding: 6px 4px;
+  flex-shrink: 0;
+}
+.selection-cancel:hover { opacity: 0.8; }
+
+.selection-topbar-actions {
+  display: flex;
+  align-items: center;
+  gap: 26px;
+  flex-wrap: wrap;
+  margin-left: auto;
+}
+
+.selection-action-wrap { position: relative; display: flex; }
+
+.selection-action {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  border: none;
+  background: transparent;
+  color: #f4f4f6;
+  font-size: 13.5px;
+  cursor: pointer;
+  padding: 6px 2px;
+  white-space: nowrap;
+}
+.selection-action:hover { color: var(--cyan); }
+.selection-action:disabled { opacity: 0.35; cursor: not-allowed; }
+.selection-action:disabled:hover { color: #f4f4f6; }
+.selection-action.danger:hover { color: #ff6b6b; }
+.selection-action-icon { font-size: 14px; display: flex; align-items: center; }
+.selection-action.select-all .selection-action-icon { font-size: 12px; }
+.selection-action.select-all.on { color: var(--purple-light); }
+.selection-action.select-all.on:hover { color: var(--cyan); }
+
+.selection-move-menu {
+  top: 32px;
+  left: 0;
+  right: auto;
+}
+
+.new-page-row {
+  width: 100%;
+  max-width: 800px;
+  display: flex;
+  justify-content: center;
+  margin-top: 18px;
+}
+
+.new-page-btn {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 9px 18px;
+  border: 1px dashed var(--border-strong);
+  border-radius: 20px;
+  background: transparent;
+  color: var(--text-muted);
+  font-size: 13px;
+  font-family: inherit;
+  cursor: pointer;
+}
+.new-page-btn:hover { color: var(--text); border-color: var(--purple-light); background: rgba(100,108,255,0.08); }
+
+.caption-lock { font-size: 10px; display: flex; align-items: center; }
+
+.editor-layout { display: flex; flex-direction: column; flex: 1; min-height: 0; background: var(--bg); }
+
+.word-topbar {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 7px 14px;
+  background: var(--panel);
+  border-bottom: 1px solid var(--border);
+  flex-shrink: 0;
+}
+
+.word-topbar-left { display: flex; align-items: center; gap: 2px; flex-shrink: 0; }
+
+.word-topbar-divider { width: 1px; height: 18px; background: var(--border-strong); margin: 0 4px; }
+
+.word-icon-btn {
+  width: 28px;
+  height: 28px;
+  border: none;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--text);
+  font-size: 14px;
+  cursor: pointer;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+.word-icon-btn:hover { background: rgba(120,120,120,0.14); }
+
+.word-return-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 28px;
+  padding: 0 10px;
+  border: none;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--text);
+  font-size: 13px;
+  font-weight: 600;
+  cursor: pointer;
+  font-family: inherit;
+  white-space: nowrap;
+}
+.word-return-btn:hover { background: rgba(120,120,120,0.14); }
+
+.word-topbar-title {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text);
+  white-space: nowrap;
+  overflow: hidden;
+}
+.word-topbar-title > span:first-child { overflow: hidden; text-overflow: ellipsis; }
+.word-topbar-app { color: var(--text-muted); font-weight: 400; flex-shrink: 0; }
+
+.word-topbar-right { display: flex; align-items: center; gap: 10px; flex-shrink: 0; }
+
+.word-topbar-user {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12.5px;
+  color: var(--text-muted);
+  white-space: nowrap;
+}
+
+.word-topbar-avatar {
+  width: 22px;
+  height: 22px;
+  border-radius: 50%;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 10px;
+  font-weight: 700;
+  color: #fff;
+  background: linear-gradient(135deg, var(--purple), var(--cyan));
+  flex-shrink: 0;
+}
+
+.word-share-btn {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 14px;
+  border: none;
+  border-radius: 16px;
+  background: linear-gradient(135deg, var(--purple), var(--cyan));
+  color: #fff;
+  font-size: 12.5px;
+  font-weight: 600;
+  cursor: pointer;
+  white-space: nowrap;
+}
+.word-share-btn:hover { filter: brightness(1.08); }
+
+.menubar-lock-badge {
+  flex-shrink: 0;
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  padding: 3px 9px;
+  border: none;
+  border-radius: 12px;
+  background: rgba(239,68,68,0.14);
+  color: #ef4444;
+  font-size: 11px;
+  font-weight: 600;
+  cursor: pointer;
+}
+.menubar-lock-badge:hover { background: rgba(239,68,68,0.22); }
+
+.canvas-title:disabled { color: var(--text); opacity: 0.85; cursor: not-allowed; }
+.canvas-input[contenteditable="false"] { opacity: 0.85; cursor: not-allowed; }
+
+.word-ribbon {
+  background: var(--panel);
+  border-bottom: 1px solid var(--border);
+  flex-shrink: 0;
+}
+
+.word-ribbon-tabs {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  padding: 0 10px;
+  overflow-x: auto;
+}
+
+.word-ribbon-tab {
+  padding: 8px 12px 7px;
+  border: none;
+  border-bottom: 2px solid transparent;
+  background: transparent;
+  color: var(--text-muted);
+  font-size: 12.5px;
+  cursor: pointer;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+.word-ribbon-tab:hover { color: var(--text); }
+.word-ribbon-tab.active {
+  color: var(--purple-light);
+  font-weight: 700;
+  border-bottom-color: var(--purple-light);
+}
+.word-ribbon-tab-file {
+  color: #fff;
+  background: var(--purple);
+  border-radius: 4px 4px 0 0;
+  font-weight: 600;
+}
+.word-ribbon-tab-file:hover { background: var(--purple-light); color: #fff; }
+.word-ribbon-tab-file.active { border-bottom-color: transparent; }
+
+.ribbon-collapse-toggle {
+  margin-left: auto;
+  width: 26px;
+  height: 26px;
+  flex-shrink: 0;
+  border: none;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--text-muted);
+  font-size: 12px;
+  cursor: pointer;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+.ribbon-collapse-toggle:hover {
+  background: rgba(120,120,120,0.14);
+  color: var(--text);
+}
+
+.word-ribbon-body {
+  display: flex;
+  align-items: stretch;
+  gap: 0;
+  padding: 6px 10px;
+  overflow-x: auto;
+  min-height: 74px;
+}
+
+.ribbon-group {
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  gap: 4px;
+  padding: 2px 12px;
+  border-right: 1px solid var(--border);
+  flex-shrink: 0;
+}
+.ribbon-group:last-child { border-right: none; }
+.ribbon-group-wide { min-width: 0; }
+
+.ribbon-group-content { display: flex; align-items: center; gap: 3px; flex: 1; }
+.ribbon-group-content-flow { flex-wrap: wrap; max-width: 260px; }
+.ribbon-group-stacked { flex-direction: column; align-items: flex-start; gap: 3px; }
+
+.ribbon-row { display: flex; align-items: center; gap: 3px; }
+
+.ribbon-group-label {
+  text-align: center;
+  font-size: 10.5px;
+  color: var(--text-muted);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+}
+
+.ribbon-launcher {
+  width: 12px;
+  height: 12px;
+  border: none;
+  background: transparent;
+  color: var(--text-muted);
+  font-size: 9px;
+  cursor: pointer;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+.ribbon-launcher:hover { color: var(--purple-light); }
+.ribbon-launcher-tall { width: 16px; height: 100%; align-self: center; }
+
+.ribbon-btn {
+  min-width: 26px;
+  height: 26px;
+  padding: 0 6px;
+  border-radius: 4px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--text);
+  font-size: 12.5px;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+}
+.ribbon-btn:hover { background: rgba(120,120,120,0.14); border-color: var(--border-strong); }
+.ribbon-btn:active { background: rgba(100,108,255,0.2); }
+
+.ribbon-btn-labeled {
+  height: 30px;
+  padding: 0 10px;
+  font-size: 12px;
+  gap: 6px;
+}
+
+.ribbon-btn-row { width: 100%; justify-content: flex-start; height: 24px; font-size: 12px; }
+
+.ribbon-btn-big {
+  width: 54px;
+  height: 100%;
+  flex-direction: column;
+  gap: 2px;
+  font-size: 11px;
+  padding: 4px 2px;
+}
+
+.ribbon-clipboard { align-items: stretch; gap: 6px; }
+.ribbon-clipboard-mini { display: flex; flex-direction: column; gap: 2px; justify-content: center; }
+
+.ribbon-editing { min-width: 78px; }
+
+.ribbon-select {
+  height: 26px;
+  padding: 0 6px;
+  border-radius: 4px;
+  border: 1px solid var(--border-strong);
+  background: var(--paper);
+  color: var(--text);
+  font-family: var(--font-ui);
+  font-size: 12px;
+  max-width: 150px;
+}
+
+.ribbon-select-narrow { max-width: 46px; }
+
+.ribbon-color {
+  position: relative;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 26px;
+  height: 26px;
+  border-radius: 4px;
+  font-size: 12.5px;
+  cursor: pointer;
+}
+
+.ribbon-color:hover { background: rgba(120,120,120,0.14); }
+
+.ribbon-color input[type="color"] {
+  position: absolute;
+  inset: 0;
+  opacity: 0;
+  cursor: pointer;
+}
+
+.ribbon-styles { gap: 6px; align-items: stretch; }
+
+.style-swatch {
+  width: 64px;
+  padding: 5px 4px 4px;
+  border: 1px solid var(--border-strong);
+  border-radius: 3px;
+  background: var(--paper);
+  color: var(--text);
+  cursor: pointer;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 2px;
+  overflow: hidden;
+}
+.style-swatch:hover { border-color: var(--purple-light); }
+.style-swatch-preview {
+  font-size: 15px;
+  font-weight: 600;
+  color: var(--purple-light);
+  line-height: 1.1;
+  white-space: nowrap;
+}
+.style-swatch-label {
+  font-size: 9.5px;
+  color: var(--text-muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  max-width: 100%;
+}
+
+.ribbon-placeholder {
+  display: flex;
+  align-items: center;
+  padding: 0 6px;
+  font-size: 12.5px;
+  color: var(--text-muted);
+}
+.ribbon-placeholder-link {
+  border: none;
+  background: none;
+  color: var(--purple-light);
+  font-size: 12.5px;
+  font-weight: 600;
+  cursor: pointer;
+  padding: 0 3px;
+}
+.ribbon-placeholder-link:hover { text-decoration: underline; }
+
+.canvas {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  padding: 48px 40px;
+  overflow-y: auto;
+  background: var(--bg);
+}
+
+.canvas-stack {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 36px;
+  width: 100%;
+  transform-origin: top center;
+  transition: transform 0.1s ease;
+}
+
+.canvas-page-wrap {
+  width: 100%;
+  max-width: 800px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.page-meta {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 0 4px;
+  font-family: var(--font-ui);
+  font-size: 11px;
+  color: var(--text-muted);
+}
+
+.page-remove-btn {
+  border: none;
+  border-radius: 10px;
+  background: transparent;
+  color: var(--text-muted);
+  font-size: 11px;
+  padding: 3px 9px;
+  cursor: pointer;
+  opacity: 0;
+  transition: opacity 0.12s ease, color 0.12s ease, background 0.12s ease;
+}
+.canvas-page-wrap:hover .page-remove-btn,
+.page-remove-btn:focus-visible { opacity: 1; }
+.page-remove-btn:hover { color: #ef4444; background: rgba(239,68,68,0.12); }
+
+.canvas-page {
+  position: relative;
+  width: 100%;
+  max-width: 800px;
+  background: var(--paper);
+  color: var(--paper-text);
+  border: 1px solid var(--border-strong);
+  border-radius: 8px;
+  padding: 56px 64px;
+  box-shadow: 0 4px 24px rgba(0,0,0,0.08);
+  transform-origin: top center;
+  transition: transform 0.1s ease, box-shadow 0.15s ease, border-color 0.15s ease;
+}
+
+.canvas-page.is-current {
+  border-color: var(--purple-light);
+  box-shadow: 0 4px 24px rgba(0,0,0,0.08), 0 0 0 2px rgba(100,108,255,0.35);
+}
+
+.canvas-page-wrap.orientation-landscape,
+.canvas-page-wrap.orientation-landscape .canvas-page { max-width: 1050px; }
+
+.canvas-page.margins-narrow { padding: 32px 36px; }
+.canvas-page.margins-wide { padding: 64px 120px; }
+
+.canvas-page.page-border-solid { outline: 3px solid var(--purple-light); outline-offset: -14px; }
+.canvas-page.page-border-double { outline: 6px double var(--purple-light); outline-offset: -16px; }
+
+.page-watermark {
+  position: absolute;
+  top: 50%;
+  left: 50%;
+  transform: translate(-50%, -50%) rotate(-30deg);
+  font-size: 60px;
+  font-weight: 700;
+  color: var(--text-muted);
+  opacity: 0.16;
+  pointer-events: none;
+  white-space: nowrap;
+  z-index: 0;
+  user-select: none;
+}
+
+.doc-comment {
+  background: rgba(255, 214, 92, 0.4);
+  border-bottom: 2px dotted var(--purple-light);
+  border-radius: 2px;
+  padding: 0 1px;
+  cursor: help;
+}
+
+.ribbon-swatches { gap: 6px; }
+.color-swatch {
+  width: 22px;
+  height: 22px;
+  flex-shrink: 0;
+  border-radius: 50%;
+  border: 2px solid var(--border-strong);
+  cursor: pointer;
+  padding: 0;
+  transition: transform 0.1s ease;
+}
+.color-swatch:hover { transform: scale(1.12); }
+.color-swatch.on { box-shadow: 0 0 0 2px var(--panel), 0 0 0 4px var(--purple-light); }
+
+.ribbon-btn.active {
+  background: rgba(100,108,255,0.2);
+  border-color: var(--border-strong);
+  color: var(--purple-light);
+}
+
+.symbol-btn {
+  width: 26px;
+  height: 26px;
+  border: 1px solid var(--border-strong);
+  border-radius: 4px;
+  background: var(--paper);
+  color: var(--text);
+  font-size: 14px;
+  cursor: pointer;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+.symbol-btn:hover { border-color: var(--purple-light); background: rgba(100,108,255,0.1); }
+
+.pen-swatch {
+  width: 24px;
+  height: 24px;
+  border-radius: 6px;
+  border: 2px solid var(--border-strong);
+  cursor: pointer;
+  padding: 0;
+  transition: transform 0.1s ease;
+}
+.pen-swatch:hover { transform: scale(1.1); border-color: var(--purple-light); }
+
+.canvas-rule {
+  height: 2px;
+  width: 48px;
+  margin-bottom: 22px;
+  border-radius: 2px;
+  background: linear-gradient(90deg, var(--purple), var(--cyan));
+}
+
+.canvas-title {
+  display: block;
+  width: 100%;
+  border: none;
+  outline: none;
+  background: transparent;
+  color: var(--text);
+  font-family: Georgia, serif;
+  font-size: 32px;
+  font-weight: 700;
+  margin-bottom: 26px;
+}
+
+.canvas-title::placeholder { color: rgba(120,120,120,0.5); }
+
+.canvas-input {
+  min-height: 720px;
+  outline: none;
+  font-size: 19px;
+  line-height: 1.8;
+  color: var(--text);
+}
+
+.canvas-input h1 { font-size: 28px; margin: 0.6em 0 0.3em; }
+.canvas-input h2 { font-size: 23px; margin: 0.6em 0 0.3em; }
+.canvas-input h3 { font-size: 19px; margin: 0.6em 0 0.3em; }
+.canvas-input p { margin: 0 0 0.8em; }
+.canvas-input ul, .canvas-input ol { margin: 0 0 0.8em; padding-left: 1.4em; }
+
+.canvas-input .doc-table {
+  border-collapse: collapse;
+  width: 100%;
+  margin: 0 0 1em;
+  font-size: 0.85em;
+}
+.canvas-input .doc-table td {
+  border: 1px solid var(--border-strong);
+  padding: 6px 10px;
+  min-width: 40px;
+}
+
+.canvas-input .doc-toc {
+  border: 1px solid var(--border-strong);
+  border-radius: 8px;
+  padding: 14px 18px;
+  margin: 0 0 1em;
+  background: rgba(120,120,120,0.06);
+}
+.canvas-input .doc-toc p { margin: 0.25em 0; }
+.canvas-input .doc-toc a { color: var(--purple-light); text-decoration: none; }
+.canvas-input .doc-toc a:hover { text-decoration: underline; }
+.canvas-input .doc-toc .toc-h2 { padding-left: 1.2em; }
+.canvas-input .doc-toc .toc-h3 { padding-left: 2.4em; font-size: 0.92em; }
+
+.canvas-input .footnote-ref {
+  color: var(--purple-light);
+  cursor: default;
+}
+.canvas-input .footnote-text {
+  font-size: 0.82em;
+  color: var(--text-muted);
+  border-top: 1px solid var(--border);
+  padding-top: 6px;
+  margin-top: 2em;
+}
+
+.canvas-status {
+  width: 100%;
+  max-width: 800px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  padding-top: 14px;
+  margin-top: 8px;
+  border-top: 1px solid var(--border);
+  font-family: var(--font-ui);
+  font-size: 11px;
+  color: var(--text-muted);
+}
+
+.canvas-status-left {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+
+.canvas-status-right {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+}
+
+.canvas-status-sep {
+  width: 1px;
+  height: 12px;
+  background: var(--border-strong);
+  flex-shrink: 0;
+}
+
+.canvas-status-item { display: flex; align-items: center; gap: 5px; }
+.canvas-status-icon { font-size: 11px; }
+
+.canvas-status-btn {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 24px;
+  border: none;
+  border-radius: 5px;
+  background: transparent;
+  color: var(--text-muted);
+  font-size: 13px;
+  cursor: pointer;
+}
+.canvas-status-btn:hover { background: rgba(120,120,120,0.12); color: var(--text); }
+.canvas-status-btn.active { background: rgba(100,108,255,0.16); color: var(--purple-light); }
+
+.zoom-control {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.zoom-btn {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 20px;
+  height: 20px;
+  border: none;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--text-muted);
+  font-size: 13px;
+  line-height: 1;
+  cursor: pointer;
+}
+.zoom-btn:hover { background: rgba(120,120,120,0.12); color: var(--text); }
+
+.zoom-slider {
+  width: 80px;
+  accent-color: var(--purple-light);
+  cursor: pointer;
+}
+
+.zoom-label {
+  width: 34px;
+  flex-shrink: 0;
+  color: var(--text-muted);
+}
+
+/* ============ MODERN UI LAYER ============
+   Shared widget styling, driven entirely by the tokens defined per theme.
+   Diary keeps its scrapbook overrides (they have higher specificity). */
+
+.app {
+  letter-spacing: -0.003em;
+  line-height: 1.4;
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+}
+.app button, .app select, .app input { font-family: inherit; }
+.app button, .app select, .app .search-bar, .app .note-card-thumb, .app .rail-nav-item {
+  transition: background-color 0.14s ease, border-color 0.14s ease, color 0.14s ease,
+    box-shadow 0.18s ease, transform 0.18s ease, opacity 0.14s ease;
+}
+
+/* icons: lighter, consistent stroke */
+.app svg[stroke-width="2"] { stroke-width: 1.75; }
+.app svg { flex-shrink: 0; }
+
+/* keyboard focus */
+.app :is(button, select, [role="button"]):focus-visible,
+.app .ribbon-color:focus-within,
+.app .zoom-slider:focus-visible {
+  outline: 2px solid var(--purple-light);
+  outline-offset: 2px;
+}
+
+/* slim scrollbars */
+.app * { scrollbar-width: thin; scrollbar-color: var(--border-strong) transparent; }
+.app *::-webkit-scrollbar { width: 12px; height: 12px; }
+.app *::-webkit-scrollbar-track { background: transparent; }
+.app *::-webkit-scrollbar-thumb {
+  background: var(--border-strong);
+  border-radius: 999px;
+  border: 3px solid transparent;
+  background-clip: padding-box;
+}
+.app *::-webkit-scrollbar-thumb:hover { background: var(--text-muted); background-clip: padding-box; }
+
+/* ---------- sidebar rail ---------- */
+.rail { border-radius: 20px; padding: 16px 10px; box-shadow: var(--shadow-sm); }
+.rail-profile { border-radius: 12px; }
+.rail-profile:hover { background: var(--hover); border-color: transparent; }
+.rail-avatar { box-shadow: 0 0 0 2px var(--panel), 0 0 0 3px var(--border-strong); }
+.rail-profile-name { font-weight: 600; }
+.rail-profile-caret { display: flex; color: var(--text-muted); }
+
+.rail-nav-item {
+  height: 36px;
+  gap: 10px;
+  border-radius: var(--r-md);
+  font-weight: 500;
+  color: var(--text);
+}
+.rail-nav-item:hover { background: var(--hover); }
+.rail-nav-item.active { background: var(--accent-soft); color: var(--purple-light); font-weight: 600; }
+.rail-nav-icon { width: 20px; font-size: 0; color: var(--text-muted); }
+.rail-nav-item:hover .rail-nav-icon { color: var(--text); }
+.rail-nav-item.active .rail-nav-icon { color: var(--purple-light); }
+.rail-nav-icon svg { width: 17px; height: 17px; }
+.rail-nav-count {
+  font-family: var(--font-app);
+  font-size: 12px;
+  font-weight: 500;
+  font-variant-numeric: tabular-nums;
+}
+.rail-nav-item.active .rail-nav-count { color: var(--purple-light); }
+.rail-nav-caret { display: flex; align-items: center; justify-content: center; width: 16px; }
+.rail-nav-divider { background: var(--border); margin: 8px 8px; }
+
+.theme-toggle {
+  background: var(--field);
+  border: 1px solid var(--border);
+  margin-bottom: 6px;
+  height: 38px;
+}
+.theme-toggle:hover { background: var(--hover); }
+.theme-toggle .rail-nav-icon { color: var(--purple-light); font-size: 0; }
+.rail.collapsed .theme-toggle { border-color: transparent; }
+
+.folder-item { padding-left: 12px; height: 32px; }
+.folder-item .rail-nav-label { font-weight: 450; }
+.folder-item.active .rail-nav-label { font-weight: 600; }
+.folder-add-btn {
+  width: 22px; height: 22px; border-radius: 7px; margin-right: 2px;
+  background: var(--hover); color: var(--text-muted);
+}
+.folder-add-btn:hover { background: var(--accent-soft-strong); color: var(--purple-light); }
+.folder-row-actions { gap: 1px; }
+.folder-row-actions button { width: 24px; height: 24px; border-radius: 7px; font-size: 0; }
+.folder-row-actions button:hover { background: var(--pressed); color: var(--text); }
+.folder-row-actions button[aria-label="Delete folder"]:hover { background: var(--danger-soft); color: var(--danger); }
+.folder-rename-input { border-radius: 8px; padding: 4px 8px; box-shadow: 0 0 0 3px var(--ring); }
+
+.rail-edge-toggle {
+  width: 24px; height: 24px; right: -12px;
+  background: var(--panel); color: var(--text-muted);
+  border: 1px solid var(--border-strong); box-shadow: var(--shadow-sm);
+  font-size: 0;
+}
+.rail-edge-toggle:hover { color: var(--text); background: var(--panel); border-color: var(--text-muted); box-shadow: var(--shadow-md); }
+.rail-edge-toggle.collapsed { right: -12px; }
+
+/* ---------- home header & controls ---------- */
+.home-title { font-size: 26px; font-weight: 700; letter-spacing: -0.025em; line-height: 1.2; margin: 0; }
+.breadcrumb { font-size: 12.5px; gap: 6px; }
+.breadcrumb-sep { display: flex; align-items: center; color: var(--text-muted); opacity: 0.7; }
+.breadcrumb-current { font-weight: 500; }
+
+.topbar-btn {
+  height: 36px; padding: 0 14px; gap: 7px;
+  border-radius: var(--r-md);
+  border: 1px solid var(--border-strong);
+  background: var(--panel);
+  color: var(--text);
+  font-size: 13px; font-weight: 500;
+  box-shadow: var(--shadow-sm);
+}
+.topbar-btn:hover { background: var(--hover); }
+.topbar-btn:active { transform: translateY(0.5px); }
+.topbar-btn.active { background: var(--accent-soft); border-color: transparent; color: var(--purple-light); }
+.topbar-btn.primary {
+  background: var(--accent); border-color: transparent; color: #fff; font-weight: 600;
+  box-shadow: 0 1px 2px rgba(15, 23, 42, 0.2), inset 0 1px 0 rgba(255, 255, 255, 0.14);
+}
+.topbar-btn.primary:hover { background: var(--accent-hover); }
+.topbar-icon { font-size: 0; opacity: 0.85; }
+
+.search-bar {
+  height: 36px; padding: 0 12px; min-width: 220px; gap: 8px;
+  border-radius: var(--r-md);
+  border: 1px solid var(--border-strong);
+  background: var(--panel);
+  box-shadow: var(--shadow-sm);
+}
+.search-bar:focus-within { border-color: var(--purple); box-shadow: 0 0 0 3px var(--ring); }
+.search-bar input { font-size: 13px; min-width: 0; }
+.search-bar input::placeholder { color: var(--text-muted); }
+.search-icon { font-size: 0; }
+
+.kebab-btn {
+  width: 36px; height: 36px; border-radius: var(--r-md);
+  border: 1px solid var(--border-strong); background: var(--panel);
+  box-shadow: var(--shadow-sm); font-size: 0;
+}
+.kebab-btn:hover { background: var(--hover); }
+
+.kebab-dropdown, .card-submenu {
+  background: var(--menu-bg);
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  padding: 5px;
+  box-shadow: var(--shadow-lg);
+  animation: menu-pop 0.14s ease-out;
+  transform-origin: top right;
+}
+.card-submenu { transform-origin: top left; }
+.kebab-dropdown { top: 44px; min-width: 200px; }
+.kebab-dropdown button, .card-submenu button {
+  display: flex; align-items: center; gap: 8px;
+  padding: 8px 10px; border-radius: 8px;
+  font-size: 13px; font-weight: 450; color: var(--text);
+}
+.kebab-dropdown button:hover, .card-submenu button:hover { background: var(--hover); }
+.kebab-dropdown button.danger { color: var(--danger); }
+.kebab-dropdown button.danger:hover { background: var(--danger-soft); }
+.kebab-divider { margin: 5px 4px; }
+.rail-profile-dropdown { top: 52px; }
+.selection-move-menu { top: 38px; }
+@keyframes menu-pop {
+  from { opacity: 0; transform: translateY(-4px) scale(0.98); }
+  to { opacity: 1; transform: none; }
+}
+
+.sort-header { font-size: 12px; gap: 4px; }
+.sort-label { font-family: var(--font-app); font-size: 12px; font-weight: 500; }
+.sort-divider { font-size: 0; width: 1px; height: 12px; background: var(--border-strong); margin: 0 4px; }
+.sort-dir {
+  display: flex; align-items: center; justify-content: center;
+  width: 26px; height: 26px; border-radius: 7px; font-size: 0;
+}
+.sort-dir:hover { background: var(--hover); }
+.empty-state { padding: 64px 0; text-align: center; font-size: 14px; color: var(--text-muted); }
+
+/* ---------- note cards ---------- */
+.card-grid { gap: 22px; }
+.note-card-thumb {
+  border-radius: 16px;
+  border: 1px solid var(--border-strong);
+  box-shadow: var(--shadow-sm);
+}
+.note-card-snippet { font-size: 12px; line-height: 1.5; }
+.note-card:hover .note-card-thumb {
+  border-color: var(--note-accent, var(--purple));
+  box-shadow: var(--shadow-md);
+}
+.app:not(.diary) .note-card:hover .note-card-thumb { transform: translateY(-2px); }
+.note-card.selected .note-card-thumb {
+  border-color: var(--purple);
+  box-shadow: 0 0 0 3px var(--ring);
+}
+.note-card-caption { font-size: 13px; font-weight: 550; letter-spacing: -0.005em; }
+.note-card-date { font-family: var(--font-app); font-size: 11.5px; font-variant-numeric: tabular-nums; }
+.caption-star { color: var(--warning); }
+.caption-lock { color: var(--text-muted); }
+.card-grid.list .note-card { border-radius: 12px; }
+
+.note-card-star, .note-card-restore, .note-card-delete {
+  width: 28px; height: 28px; border-radius: 9px;
+  background: var(--glass); color: var(--glass-text);
+  backdrop-filter: blur(8px); -webkit-backdrop-filter: blur(8px);
+  box-shadow: var(--shadow-sm); font-size: 0;
+  display: flex; align-items: center; justify-content: center;
+}
+.note-card-star:hover, .note-card-restore:hover { color: var(--purple-light); }
+.note-card-star.on { color: var(--warning); }
+.note-card-delete:hover { background: var(--danger); color: #fff; }
+.note-card-select {
+  width: 26px; height: 26px; border-radius: 50%;
+  border: 1.5px solid var(--border-strong);
+  background: var(--glass); box-shadow: var(--shadow-sm);
+}
+.note-card-select:hover { border-color: var(--purple); background: var(--accent-soft-strong); }
+.note-card-select-dot { width: 0; height: 0; }
+
+.select-check {
+  width: 24px; height: 24px; border-radius: 50%;
+  border: 1.5px solid var(--border-strong);
+  background: var(--glass); box-shadow: var(--shadow-sm);
+  justify-content: center; font-size: 0;
+}
+.select-check.on { background: var(--accent); border-color: var(--accent); color: #fff; }
+
+/* ---------- selection bar ---------- */
+.selection-topbar {
+  gap: 8px; padding: 8px 10px 8px 12px;
+  border-radius: 14px; box-shadow: var(--shadow-md);
+}
+.app.dark .selection-topbar, .app.plaid .selection-topbar { background: var(--bar-bg); }
+.selection-cancel { height: 32px; padding: 0 12px 0 8px; border-radius: 8px; gap: 8px; }
+.selection-cancel:hover { opacity: 1; background: rgba(255, 255, 255, 0.1); }
+.selection-topbar-actions { gap: 2px; }
+.selection-action {
+  height: 32px; padding: 0 11px; gap: 7px;
+  border-radius: 8px; font-size: 13px; font-weight: 500;
+}
+.selection-action:hover { background: rgba(255, 255, 255, 0.1); color: #fff; }
+.selection-action:disabled:hover { background: transparent; color: #f4f4f6; }
+.selection-action.danger:hover { background: rgba(255, 90, 95, 0.2); color: #ff9094; }
+.selection-action-icon { font-size: 0; opacity: 0.9; }
+.selection-action.select-all.on { color: #b4bfff; }
+.selection-action.select-all.on:hover { color: #fff; }
+
+/* ---------- floating action button & toast ---------- */
+.fab-new-note {
+  height: 44px; padding: 0 20px 0 16px; gap: 8px;
+  border-radius: 14px; border: none;
+  background: var(--accent); color: #fff;
+  backdrop-filter: none; -webkit-backdrop-filter: none;
+  box-shadow: 0 10px 24px -6px rgba(79, 70, 229, 0.55), 0 2px 4px rgba(15, 23, 42, 0.14), inset 0 1px 0 rgba(255, 255, 255, 0.16);
+}
+.app.dark .fab-new-note, .app.plaid .fab-new-note {
+  box-shadow: 0 12px 28px -6px rgba(91, 108, 242, 0.55), 0 2px 4px rgba(0, 0, 0, 0.35), inset 0 1px 0 rgba(255, 255, 255, 0.16);
+}
+.fab-new-note:hover { background: var(--accent-hover); transform: translateY(-1px); }
+.fab-new-note:active { transform: translateY(0); }
+.fab-icon { font-size: 0; }
+.fab-label { font-size: 14px; font-weight: 600; letter-spacing: -0.005em; }
+
+.toast {
+  bottom: 28px; left: 50%; right: auto;
+  max-width: min(90vw, 440px);
+  padding: 10px 16px; border-radius: 12px;
+  font-size: 13px; font-weight: 500; line-height: 1.4;
+  box-shadow: var(--shadow-lg);
+  z-index: 30;
+  transform: translateX(-50%);
+  animation: toast-pop 0.18s ease-out;
+}
+@keyframes toast-pop {
+  from { opacity: 0; transform: translateX(-50%) translateY(8px); }
+  to { opacity: 1; transform: translateX(-50%); }
+}
+
+/* theme-specific touch-ups */
+.app.diary .fab-new-note {
+  background: var(--accent); border-color: transparent; color: #fff;
+  box-shadow: var(--shadow-md);
+}
+.app.diary .fab-new-note:hover { background: var(--accent-hover); }
+.app.plaid .rail-edge-toggle { background: #161d36; }
+.app.diary .topbar-btn { color: #5a3d36; }
+.app.diary .note-card-date { color: rgba(253, 243, 236, 0.88); }
+.sort-label { color: var(--text); }
+.app.diary .zoom-slider { background: rgba(253, 243, 236, 0.35); }
+.app.diary .zoom-slider::-moz-range-track { background: rgba(253, 243, 236, 0.35); }
+.app.diary .canvas-status-icon.saved { color: #b7e0ae; }
+.app.diary .canvas-status-icon.unsaved { color: #f5d58f; }
+
+/* ---------- editor top bar ---------- */
+.word-topbar { padding: 8px 14px; gap: 12px; }
+.word-return-btn { height: 32px; padding: 0 12px 0 9px; border-radius: 8px; font-weight: 500; }
+.word-return-btn:hover, .word-icon-btn:hover { background: var(--hover); }
+.word-icon-btn { width: 32px; height: 32px; border-radius: 8px; font-size: 0; color: var(--text); }
+.word-topbar-divider { height: 16px; margin: 0 6px; }
+.word-topbar-title { font-weight: 600; letter-spacing: -0.01em; }
+.word-topbar-app { font-weight: 450; }
+.word-topbar-user { font-weight: 500; }
+.word-share-btn {
+  height: 32px; padding: 0 14px; gap: 7px;
+  border-radius: var(--r-md);
+  background: var(--accent);
+  box-shadow: 0 1px 2px rgba(15, 23, 42, 0.2), inset 0 1px 0 rgba(255, 255, 255, 0.14);
+}
+.word-share-btn:hover { background: var(--accent-hover); filter: none; }
+.menubar-lock-badge { border-radius: 999px; padding: 3px 10px; background: var(--danger-soft); color: var(--danger); }
+
+/* ---------- ribbon ---------- */
+.word-ribbon-tabs { gap: 2px; padding: 6px 12px 0; }
+.word-ribbon-tab {
+  height: 28px; padding: 0 12px; margin-bottom: 6px;
+  border: none; border-radius: 8px;
+  font-size: 12.5px; font-weight: 500; color: var(--text-muted);
+}
+.word-ribbon-tab:hover { background: var(--hover); color: var(--text); }
+.word-ribbon-tab.active { background: var(--accent-soft); color: var(--purple-light); font-weight: 600; }
+.word-ribbon-tab-file { margin-right: 6px; background: var(--accent); color: #fff; font-weight: 600; }
+.word-ribbon-tab-file:hover { background: var(--accent-hover); color: #fff; }
+.word-ribbon-tab-file.active { background: var(--accent); color: #fff; }
+.ribbon-collapse-toggle { width: 28px; height: 28px; margin-bottom: 6px; border-radius: 8px; font-size: 0; }
+
+.word-ribbon-body { padding: 8px 12px 10px; min-height: 86px; }
+.ribbon-group { padding: 0 12px; gap: 6px; }
+.ribbon-group-content { gap: 4px; }
+.ribbon-group-wide .ribbon-group-content-flow { max-width: 780px; }
+.ribbon-row { gap: 4px; }
+.ribbon-group-label { font-size: 11px; font-weight: 500; letter-spacing: 0.01em; color: var(--text-muted); gap: 3px; }
+.ribbon-launcher { width: 16px; height: 16px; border-radius: 5px; font-size: 0; }
+.ribbon-launcher:hover { background: var(--hover); color: var(--purple-light); }
+.ribbon-launcher-tall { width: 20px; height: 100%; }
+
+.ribbon-btn {
+  min-width: 28px; height: 28px; padding: 0 7px; gap: 6px;
+  border-radius: 7px; border: 1px solid transparent;
+  font-size: 12.5px; font-weight: 500;
+}
+.ribbon-btn svg { width: 16px; height: 16px; }
+.ribbon-btn:hover { background: var(--hover); border-color: transparent; }
+.ribbon-btn:active { background: var(--pressed); }
+.ribbon-btn.active { background: var(--accent-soft-strong); border-color: transparent; color: var(--purple-light); }
+.ribbon-btn-labeled { height: 32px; padding: 0 12px; font-size: 12.5px; background: var(--field); border-color: var(--border); }
+.ribbon-btn-labeled:hover { background: var(--hover); border-color: var(--border-strong); }
+.ribbon-btn-row { height: 26px; font-size: 12.5px; }
+.ribbon-btn-row svg { width: 14px; height: 14px; }
+.ribbon-btn-big { width: 54px; height: 100%; gap: 4px; border-radius: 10px; font-size: 11.5px; }
+.ribbon-btn-big svg { width: 22px; height: 22px; color: var(--purple-light); }
+.font-step { display: inline-flex; align-items: flex-start; gap: 1px; font-size: 13.5px; font-weight: 600; line-height: 1; }
+.font-step svg { width: 9px; height: 9px; margin-top: -1px; color: var(--text-muted); }
+
+.ribbon-select {
+  -webkit-appearance: none; appearance: none;
+  height: 28px; padding: 0 26px 0 10px;
+  border-radius: 8px; border: 1px solid var(--border-strong);
+  background-color: var(--panel);
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%238b90a3' stroke-width='2.4' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m6 9 6 6 6-6'/%3E%3C/svg%3E");
+  background-repeat: no-repeat;
+  background-position: right 8px center;
+  background-size: 12px;
+  color: var(--text);
+  font-family: var(--font-app); font-size: 12.5px; font-weight: 500;
+  max-width: 150px; cursor: pointer;
+  box-shadow: var(--shadow-sm);
+}
+.ribbon-select:hover { border-color: var(--text-muted); }
+.ribbon-select:focus { outline: none; border-color: var(--purple); box-shadow: 0 0 0 3px var(--ring); }
+.ribbon-select-narrow { min-width: 64px; max-width: 120px; padding-right: 24px; }
+
+.ribbon-color { width: 28px; height: 28px; border-radius: 7px; color: var(--text); }
+.ribbon-color:hover { background: var(--hover); }
+.ribbon-swatches { gap: 7px; }
+.color-swatch {
+  width: 22px; height: 22px; border: 2px solid var(--panel);
+  box-shadow: 0 0 0 1px var(--border-strong);
+}
+.color-swatch:hover { transform: scale(1.1); }
+.color-swatch.on { box-shadow: 0 0 0 1px var(--panel), 0 0 0 3px var(--purple); }
+.pen-swatch { width: 22px; height: 22px; border-radius: 50%; border: 2px solid var(--panel); box-shadow: 0 0 0 1px var(--border-strong); }
+.pen-swatch:hover { transform: scale(1.1); border-color: var(--panel); box-shadow: 0 0 0 1px var(--border-strong), 0 0 0 3px var(--ring); }
+.symbol-btn { width: 28px; height: 28px; border-radius: 7px; border-color: var(--border); background: var(--field); }
+.symbol-btn:hover { border-color: transparent; background: var(--accent-soft-strong); color: var(--purple-light); }
+
+.ribbon-styles { gap: 6px; }
+.style-swatch {
+  width: 70px; padding: 9px 3px 7px; gap: 5px;
+  border-radius: 10px; border: 1px solid var(--border);
+  background: var(--panel); overflow: hidden;
+}
+.style-swatch:hover { border-color: var(--purple); background: var(--accent-soft); }
+.style-swatch-preview { max-width: 100%; font-size: 12.5px; letter-spacing: -0.02em; overflow: hidden; }
+.style-swatch-label { font-size: 10.5px; }
+.ribbon-placeholder-link { border-radius: 6px; }
+
+/* ---------- page canvas & status bar ---------- */
+.canvas { padding: 40px; }
+.canvas-page {
+  border-radius: 10px;
+  border: 1px solid var(--border);
+  box-shadow: var(--shadow-md);
+}
+.canvas-page.is-current { border-color: var(--border-strong); box-shadow: var(--shadow-md), 0 0 0 2px var(--ring); }
+.canvas-input h1, .canvas-input h2, .canvas-input h3 { letter-spacing: -0.02em; line-height: 1.25; font-weight: 700; }
+.page-meta { font-family: var(--font-app); font-size: 12px; font-weight: 500; font-variant-numeric: tabular-nums; }
+.page-remove-btn { border-radius: 8px; padding: 4px 10px; font-size: 12px; }
+.page-remove-btn:hover { color: var(--danger); background: var(--danger-soft); }
+.new-page-btn { height: 38px; padding: 0 18px; border-radius: var(--r-md); font-weight: 500; }
+.new-page-btn:hover { border-color: var(--purple); background: var(--accent-soft); color: var(--purple-light); }
+
+.canvas-status { font-family: var(--font-app); font-size: 12px; font-weight: 450; gap: 16px; }
+.canvas-status-left { gap: 10px; }
+.canvas-status-right { gap: 6px; }
+.canvas-status-sep { height: 14px; background: var(--border); }
+.canvas-status-item { gap: 6px; }
+.canvas-status-icon { display: flex; font-size: 0; color: var(--text-muted); }
+.canvas-status-icon.saved { color: var(--success); }
+.canvas-status-icon.unsaved { color: var(--warning); }
+.canvas-status-btn { width: 28px; height: 28px; border-radius: 7px; font-size: 0; }
+.canvas-status-btn:hover { background: var(--hover); }
+.canvas-status-btn.active { background: var(--accent-soft-strong); color: var(--purple-light); }
+.zoom-control { gap: 8px; }
+.zoom-btn { width: 24px; height: 24px; border-radius: 7px; font-size: 0; }
+.zoom-btn:hover { background: var(--hover); }
+.zoom-label { width: 40px; font-variant-numeric: tabular-nums; text-align: right; font-weight: 500; }
+.zoom-slider {
+  -webkit-appearance: none; appearance: none;
+  width: 96px; height: 4px; border-radius: 999px;
+  background: var(--border-strong); accent-color: var(--purple);
+}
+.zoom-slider::-webkit-slider-runnable-track { height: 4px; border-radius: 999px; background: transparent; }
+.zoom-slider::-webkit-slider-thumb {
+  -webkit-appearance: none; appearance: none;
+  width: 14px; height: 14px; margin-top: -5px; border-radius: 50%;
+  background: var(--panel); border: 2px solid var(--purple);
+  box-shadow: var(--shadow-sm); cursor: pointer; transition: transform 0.12s ease;
+}
+.zoom-slider::-webkit-slider-thumb:hover { transform: scale(1.18); }
+.zoom-slider::-moz-range-track { height: 4px; border-radius: 999px; background: var(--border-strong); }
+.zoom-slider::-moz-range-thumb {
+  width: 10px; height: 10px; border-radius: 50%;
+  background: var(--panel); border: 2px solid var(--purple); cursor: pointer;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .app *, .app *::before, .app *::after { transition: none !important; animation: none !important; }
+}
+
+@media print {
+  .rail, .word-topbar, .word-ribbon, .canvas-status, .new-page-row, .home-header, .breadcrumb, .sort-header, .page-meta { display: none; }
+  .canvas { padding: 0; overflow: visible; }
+  .canvas-stack { transform: none !important; zoom: 1 !important; gap: 0; }
+  .canvas-page { box-shadow: none; max-width: 100%; page-break-after: always; border: none; }
+}
+
+/* phone layout, scoped to .device.is-mobile (auto below 720px, or forced by the switcher) */
+:where(.device.is-mobile) .home-layout { flex-direction: column; padding: 12px; gap: 12px; }
+:where(.device.is-mobile) .rail { width: 100% !important; flex-direction: row; flex-wrap: wrap; border-radius: 18px; padding: 10px 14px; }
+:where(.device.is-mobile) .rail-nav { flex-direction: row; flex-wrap: wrap; }
+:where(.device.is-mobile) .rail-nav .rail-nav-item { width: auto; }
+:where(.device.is-mobile) .rail-nav-divider,
+:where(.device.is-mobile) .folder-item,
+:where(.device.is-mobile) .rail-edge-toggle { display: none; }
+:where(.device.is-mobile) .home-header { align-items: flex-start; }
+:where(.device.is-mobile) .home-header-actions { width: 100%; }
+:where(.device.is-mobile) .search-bar { width: 100%; }
+:where(.device.is-mobile) .card-grid { grid-template-columns: repeat(auto-fill, minmax(140px, 1fr)); gap: 14px; }
+:where(.device.is-mobile) .word-topbar-app,
+:where(.device.is-mobile) .word-topbar-user span:last-child { display: none; }
+:where(.device.is-mobile) .word-ribbon-tabs { flex-wrap: nowrap; }
+:where(.device.is-mobile) .word-ribbon-body { overflow-x: auto; flex-wrap: nowrap; }
+:where(.device.is-mobile) .canvas { padding: 28px 20px; }
+:where(.device.is-mobile) .canvas-page { padding: 32px 24px; }
+:where(.device.is-mobile) .canvas-title { font-size: 26px; }
+:where(.device.is-mobile) .canvas-status { flex-direction: column; align-items: flex-start; gap: 10px; }
+:where(.device.is-mobile) .canvas-status-left { gap: 8px; }
+:where(.device.is-mobile) .canvas-status-right { width: 100%; justify-content: space-between; }
+
+/* ============ ACCESSIBILITY & SHARED HELPERS ============ */
+.m-top, .m-search-row, .m-chips, .m-folders, .m-card-lead, .m-card-sub, .m-back, .m-format, .m-word-bar { display: none; }
+.sr-only { position: absolute; width: 1px; height: 1px; margin: -1px; padding: 0; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; border: 0; }
+.m-folder-row .m-card-lead { display: flex; }
+
+.skip-link {
+  position: absolute; left: 12px; top: -64px; z-index: 100;
+  display: flex; align-items: center; min-height: 44px; padding: 0 16px; border-radius: 10px;
+  background: var(--accent); color: #fff; font-size: 14px; font-weight: 600; text-decoration: none;
+}
+.skip-link:focus { top: 12px; outline: 2px solid #fff; outline-offset: 2px; }
+.home-main:focus { outline: none; }
+
+/* entry cards: the title is the real button, stretched over the whole card */
+button.note-card-open {
+  background: none; border: none; padding: 0; margin: 0;
+  font-family: inherit; line-height: inherit; letter-spacing: inherit;
+  text-align: left; cursor: pointer;
+}
+.note-card-open::after { content: ""; position: absolute; inset: 0; border-radius: 16px; }
+.note-card-open:focus-visible { outline: none; }
+.note-card-open:focus-visible::after { outline: 2px solid var(--purple-light); outline-offset: 3px; }
+.note-card-star, .note-card-restore, .note-card-delete, .note-card-select { z-index: 2; }
+.select-check { pointer-events: none; }
+.canvas-title::placeholder { color: var(--text-muted); opacity: 0.8; }
+
+/* empty state */
+.empty-state { display: flex; flex-direction: column; align-items: center; gap: 6px; }
+.empty-state-icon {
+  display: flex; align-items: center; justify-content: center;
+  width: 56px; height: 56px; margin-bottom: 8px; border-radius: 50%;
+  background: var(--field); color: var(--text-muted);
+}
+.empty-state-title { margin: 0; font-size: 16px; font-weight: 600; color: var(--text); }
+.empty-state-hint { margin: 0; max-width: 280px; font-size: 14px; line-height: 1.5; color: var(--text-muted); }
+.empty-cta {
+  display: inline-flex; align-items: center; gap: 8px; height: 44px; margin-top: 14px; padding: 0 20px;
+  border: none; border-radius: 12px; background: var(--accent); color: #fff;
+  font-size: 14px; font-weight: 600; cursor: pointer;
+}
+.empty-cta:hover { background: var(--accent-hover); }
+.app.diary .empty-state-title, .app.diary .empty-state-hint { color: #fdf3ec; }
+.app.diary .empty-state-icon { background: rgba(0, 0, 0, 0.25); color: #fdf3ec; }
+.kebab-dropdown button svg { color: var(--text-muted); }
+
+/* larger targets on touch devices */
+@media (pointer: coarse) and (max-width: 1024px) {
+  .ribbon-btn { min-width: 40px; height: 40px; }
+  .ribbon-btn-labeled, .ribbon-btn-row { height: 40px; }
+  .ribbon-select, .word-ribbon-tab, .ribbon-collapse-toggle { height: 40px; }
+  .word-icon-btn, .word-return-btn, .word-share-btn { min-height: 40px; min-width: 40px; }
+  .canvas-status-btn, .zoom-btn { width: 40px; height: 40px; }
+  .kebab-dropdown button, .card-submenu button { min-height: 44px; }
+  .rail-nav-item { height: 44px; }
+}
+
+@media (forced-colors: active) {
+  .note-card.selected, .m-nav-btn.active, .rail-nav-item.active { outline: 2px solid Highlight; }
+}
+
+/* ============ PHONE LAYOUT ============
+   Under 720px the dashboard follows a compact "browse" pattern: top tabs with
+   a settings menu, a search field with a Favorites switch, folder chips, and
+   simple list rows with one circular action on the right. */
+/* ============ IN-APP DIALOG ============ */
+.dlg-backdrop {
+  position: fixed; inset: 0; z-index: 1000; display: flex; align-items: center; justify-content: center;
+  padding: max(16px, var(--safe-top, env(safe-area-inset-top))) 16px max(16px, env(safe-area-inset-bottom));
+  background: rgba(10, 14, 28, 0.5); backdrop-filter: blur(2px);
+}
+.dlg {
+  width: min(420px, 100%); max-height: 100%; overflow: auto; display: flex; flex-direction: column; gap: 12px;
+  padding: 20px; border-radius: 16px; background: var(--menu-bg); color: var(--text);
+  border: 1px solid var(--border-strong); box-shadow: var(--shadow-lg);
+}
+.dlg-title { margin: 0; font-size: 18px; font-weight: 650; letter-spacing: -0.01em; }
+.dlg-message { margin: 0; font-size: 14.5px; line-height: 1.45; color: var(--text-muted); }
+.dlg-field { display: flex; flex-direction: column; gap: 6px; }
+.dlg-label { font-size: 13px; font-weight: 600; color: var(--text-muted); }
+.dlg-input {
+  width: 100%; box-sizing: border-box; padding: 11px 12px; border-radius: 10px; font: inherit; font-size: 16px;
+  background: var(--field); color: var(--text); border: 1px solid var(--border-strong); outline: none; resize: vertical;
+}
+.dlg-input:focus { border-color: var(--purple); box-shadow: 0 0 0 3px var(--ring); }
+.dlg-actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 4px; }
+.dlg-btn {
+  min-height: 42px; padding: 0 18px; border-radius: 10px; font: inherit; font-size: 14.5px; font-weight: 600; cursor: pointer;
+  background: transparent; color: var(--text); border: 1px solid var(--border-strong);
+}
+.dlg-btn:hover { background: var(--hover); }
+.dlg-btn-primary { background: var(--accent); border-color: var(--accent); color: #fff; }
+.dlg-btn-primary:hover { background: var(--accent-hover); }
+.dlg-btn-danger { background: var(--danger); border-color: var(--danger); color: #fff; }
+.dlg-btn-danger:hover { background: var(--danger); filter: brightness(0.92); }
+
+/* phone layout, scoped to .device.is-mobile (auto below 720px, or forced by the switcher) */
+:where(.device.is-mobile) .rail,
+:where(.device.is-mobile) .breadcrumb,
+:where(.device.is-mobile) .home-header,
+:where(.device.is-mobile) .sort-header { display: none; }
+:where(.device.is-mobile) .home-layout { padding: 0; gap: 0; }
+:where(.device.is-mobile) .home-main,
+:where(.device.is-mobile) .app.diary .home-main {
+    display: flex; flex-direction: column;
+    padding: max(8px, var(--safe-top, env(safe-area-inset-top))) 16px calc(100px + env(safe-area-inset-bottom));
+    border: none; border-radius: 0;
+  }
+:where(.device.is-mobile) .home-main .toast { bottom: calc(88px + env(safe-area-inset-bottom)); }
+/* tabs + settings */
+:where(.device.is-mobile) .m-top { display: flex; align-items: center; gap: 12px; order: 1; flex: none; margin-bottom: 14px; }
+:where(.device.is-mobile) .m-tabs { display: flex; flex: 1; border-bottom: 1px solid var(--border-strong); }
+:where(.device.is-mobile) .m-tab {
+    flex: 1; height: 48px; margin-bottom: -1px; padding: 0; background: transparent;
+    border: none; border-bottom: 2px solid transparent;
+    color: var(--text-muted); font-size: 16px; font-weight: 600; cursor: pointer;
+  }
+:where(.device.is-mobile) .m-tab.on { color: var(--text); border-bottom-color: var(--text); }
+:where(.device.is-mobile) .m-icon-btn {
+    display: flex; align-items: center; justify-content: center; flex: none;
+    width: 44px; height: 44px; border-radius: 50%;
+    border: 1px solid var(--border-strong); background: var(--panel); color: var(--text); cursor: pointer;
+  }
+:where(.device.is-mobile) .m-gear-wrap { position: relative; flex: none; }
+:where(.device.is-mobile) .m-gear-menu { top: 52px; right: 0; min-width: 244px; }
+:where(.device.is-mobile) .m-gear-menu button { min-height: 44px; }
+:where(.device.is-mobile) .m-menu-check { margin-left: auto; color: var(--purple-light); }
+:where(.device.is-mobile) .selecting .m-top { display: none; }
+/* search + favorites switch */
+:where(.device.is-mobile) .m-search-row { display: flex; align-items: center; gap: 12px; order: 2; flex: none; margin-bottom: 12px; }
+:where(.device.is-mobile) .m-search { flex: 1; min-width: 0; width: auto; height: 44px; border-radius: 12px; background: var(--field); border: 1px solid var(--border); box-shadow: none; }
+:where(.device.is-mobile) .m-search input { font-size: 16px; }
+:where(.device.is-mobile) .m-switch {
+    display: inline-flex; align-items: center; gap: 8px; flex: none; min-height: 44px; padding: 0;
+    background: transparent; border: none; color: var(--text); cursor: pointer;
+  }
+:where(.device.is-mobile) .m-switch-label { font-size: 13px; font-weight: 600; }
+:where(.device.is-mobile) .m-switch-track {
+    position: relative; width: 40px; height: 24px; border-radius: 999px;
+    background: var(--border-strong); transition: background-color 0.15s ease;
+  }
+:where(.device.is-mobile) .m-switch-thumb {
+    position: absolute; top: 3px; left: 3px; width: 18px; height: 18px; border-radius: 50%;
+    background: #fff; box-shadow: 0 1px 3px rgba(0, 0, 0, 0.3); transition: transform 0.15s ease;
+  }
+:where(.device.is-mobile) .m-switch.on .m-switch-track { background: var(--accent); }
+:where(.device.is-mobile) .m-switch.on .m-switch-thumb { transform: translateX(16px); }
+/* folder pills */
+:where(.device.is-mobile) .m-chips {
+    display: flex; flex: 0 0 auto; align-items: center; min-height: 52px; gap: 8px; order: 3; margin: 0 -16px 10px; padding: 6px 16px;
+    overflow-x: auto; overflow-y: hidden; scrollbar-width: none; scroll-snap-type: x proximity; scroll-padding: 0 16px;
+    -webkit-mask-image: linear-gradient(90deg, transparent 0, #000 12px, #000 calc(100% - 28px), transparent 100%);
+    mask-image: linear-gradient(90deg, transparent 0, #000 12px, #000 calc(100% - 28px), transparent 100%);
+  }
+:where(.device.is-mobile) .m-chips::-webkit-scrollbar { display: none; }
+:where(.device.is-mobile) .m-chip {
+    display: inline-flex; align-items: center; gap: 8px; flex: none; height: 38px; padding: 0 15px;
+    border: 1px solid var(--border-strong); border-radius: 999px; background: var(--panel); color: var(--text);
+    font-size: 14px; font-weight: 600; letter-spacing: -0.005em; white-space: nowrap; cursor: pointer; scroll-snap-align: start;
+    -webkit-tap-highlight-color: transparent;
+    transition: background-color 0.15s ease, color 0.15s ease, border-color 0.15s ease, box-shadow 0.15s ease, transform 0.1s ease;
+  }
+:where(.device.is-mobile) .m-chip:active { transform: scale(0.96); }
+:where(.device.is-mobile) .m-chip:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+:where(.device.is-mobile) .m-chip.on {
+    background: var(--accent); border-color: var(--accent); color: #fff; font-weight: 700;
+    box-shadow: 0 6px 14px -6px var(--accent);
+  }
+:where(.device.is-mobile) .m-chip-count {
+    display: inline-flex; align-items: center; justify-content: center; min-width: 20px; height: 20px; padding: 0 6px;
+    border-radius: 999px; background: var(--accent-soft-strong); color: var(--accent);
+    font-size: 11.5px; font-weight: 700; line-height: 1; font-variant-numeric: tabular-nums;
+  }
+:where(.device.is-mobile) .m-chip.on .m-chip-count { background: rgba(255, 255, 255, 0.26); color: #fff; }
+:where(.device.is-mobile) .m-chip-add {
+    gap: 5px; padding: 0 14px 0 11px; background: transparent; border-style: dashed; border-color: var(--border-strong); color: var(--text-muted); font-weight: 600;
+  }
+:where(.device.is-mobile) .m-chip-add:active { background: var(--hover); }
+/* neutral folder icon on the Manage folders list (replaces the coloured dot) */
+/* folder icon takes the folder's pill colour, nudged toward the text colour so it stays readable on light themes */
+.mf-icon { display: flex; flex: none; color: color-mix(in srgb, var(--chip, var(--text-muted)) 72%, var(--text)); }
+:where(.device.is-mobile) .selection-topbar { order: 1; margin-bottom: 12px; }
+:where(.device.is-mobile) .selection-topbar-actions { flex-wrap: wrap; overflow: visible; margin-left: 0; width: 100%; gap: 2px; }
+:where(.device.is-mobile) .selection-action,
+:where(.device.is-mobile) .selection-cancel { min-height: 44px; }
+/* list rows */
+:where(.device.is-mobile) .card-grid,
+:where(.device.is-mobile) .card-grid.list { order: 4; display: flex; flex-direction: column; gap: 10px; }
+:where(.device.is-mobile) .empty-state { order: 4; padding: 40px 16px; }
+:where(.device.is-mobile) .note-card,
+:where(.device.is-mobile) .card-grid.list .note-card {
+    position: relative; display: grid; grid-template-columns: minmax(0, 1fr) auto auto;
+    column-gap: 12px; row-gap: 2px; align-items: center; min-height: 72px; padding: 14px 16px;
+    background: var(--panel); border: 1px solid var(--border); border-radius: 16px;
+    transform: none !important;
+  }
+:where(.device.is-mobile) .note-card.selected { border-color: var(--purple); box-shadow: 0 0 0 3px var(--ring); }
+:where(.device.is-mobile) .note-card-thumb,
+:where(.device.is-mobile) .note-card-date,
+:where(.device.is-mobile) .card-grid.list .note-card-date,
+:where(.device.is-mobile) .app.diary .note-card-date { display: none; }
+:where(.device.is-mobile) .note-card-caption,
+:where(.device.is-mobile) .app.diary .note-card-caption {
+    grid-column: 1; grid-row: 1; align-self: end; min-width: 0;
+    font-size: 16px; font-weight: 600; color: var(--text);
+  }
+:where(.device.is-mobile) .note-card-open::after { border-radius: 16px; }
+:where(.device.is-mobile) .m-card-sub {
+    display: block; grid-column: 1; grid-row: 2; align-self: start; min-width: 0;
+    font-size: 13.5px; color: var(--text-muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+  }
+:where(.device.is-mobile) .note-card-star,
+:where(.device.is-mobile) .note-card-restore,
+:where(.device.is-mobile) .note-card-delete,
+:where(.device.is-mobile) .select-check {
+    position: relative; opacity: 1; grid-column: 2; grid-row: 1 / span 2;
+    width: 40px; height: 40px; margin: 0 -4px 0 0; border-radius: 50%;
+    background: transparent; border: 1.5px solid var(--border-strong); box-shadow: none;
+    backdrop-filter: none; -webkit-backdrop-filter: none; color: var(--text-muted);
+  }
+:where(.device.is-mobile) .note-card-star svg,
+:where(.device.is-mobile) .note-card-restore svg,
+:where(.device.is-mobile) .note-card-delete svg { width: 18px; height: 18px; }
+:where(.device.is-mobile) .note-card-delete { grid-column: 3; }
+:where(.device.is-mobile) .note-card-star.on { background: var(--accent-soft); border-color: transparent; color: var(--warning); }
+:where(.device.is-mobile) .select-check { width: 28px; height: 28px; margin: 0; }
+:where(.device.is-mobile) .select-check.on { background: var(--accent); border-color: var(--accent); color: #fff; }
+:where(.device.is-mobile) .note-card-select { display: none; }
+/* new entry button */
+:where(.device.is-mobile) .fab-new-note {
+    display: flex; position: fixed; z-index: 25; right: 16px;
+    bottom: calc(16px + env(safe-area-inset-bottom)); height: 52px; padding: 0 20px 0 16px; border-radius: 16px;
+  }
+:where(.device.is-mobile) .seg-folders .fab-new-note { display: none; }
+/* folders screen (Manage folders) */
+:where(.device.is-mobile) .seg-folders .card-grid,
+:where(.device.is-mobile) .seg-folders .empty-state,
+:where(.device.is-mobile) .seg-folders .m-search-row,
+:where(.device.is-mobile) .seg-folders .m-chips,
+:where(.device.is-mobile) .seg-folders .selection-topbar,
+:where(.device.is-mobile) .seg-folders .fab-new-note { display: none; }
+:where(.device.is-mobile) .seg-folders .m-folders { display: flex; flex-direction: column; gap: 10px; order: 1; }
+:where(.device.is-mobile) .m-back {
+    display: inline-flex; align-items: center; align-self: flex-start; gap: 4px;
+    min-height: 44px; margin: 0 0 0 -8px; padding: 0 12px 0 6px; border: none; border-radius: 12px;
+    background: transparent; color: var(--purple-light); font-size: 15px; font-weight: 600; cursor: pointer;
+  }
+:where(.device.is-mobile) .m-folders-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 6px; }
+:where(.device.is-mobile) .m-folders-title { margin: 0; font-size: 28px; font-weight: 700; letter-spacing: -0.03em; line-height: 1.15; color: var(--text); }
+:where(.device.is-mobile) .m-pill-btn {
+    display: inline-flex; align-items: center; gap: 6px; height: 44px; padding: 0 16px;
+    border: 1px solid var(--border-strong); border-radius: 12px; background: var(--panel);
+    color: var(--text); font-size: 14px; font-weight: 600; cursor: pointer;
+  }
+:where(.device.is-mobile) .m-folder-group { display: flex; flex-direction: column; gap: 8px; }
+:where(.device.is-mobile) .m-section-label { margin: 14px 4px 2px; font-size: 12.5px; font-weight: 700; letter-spacing: 0.06em; text-transform: uppercase; color: var(--text-muted); }
+:where(.device.is-mobile) .m-folder-item { display: flex; align-items: stretch; background: var(--panel); border: 1px solid var(--border); border-radius: 16px; }
+:where(.device.is-mobile) .m-folder-row {
+    display: flex; align-items: center; gap: 12px; flex: 1; min-width: 0; min-height: 68px; width: 100%; padding: 12px 8px 12px 14px;
+    background: var(--panel); border: 1px solid var(--border); border-radius: 16px; color: inherit; font: inherit; text-align: left; cursor: pointer;
+  }
+:where(.device.is-mobile) .m-folder-item .m-folder-row { background: transparent; border: none; }
+:where(.device.is-mobile) .m-folder-row:active { background: var(--pressed); }
+:where(.device.is-mobile) .m-folder-actions { display: flex; align-items: center; flex: none; padding-right: 4px; }
+:where(.device.is-mobile) .m-card-lead {
+    display: flex; flex: none; width: 44px; height: 44px; border-radius: 50%;
+    align-items: center; justify-content: center; background: var(--field); color: var(--text-muted);
+  }
+:where(.device.is-mobile) .m-folder-text { display: flex; flex-direction: column; flex: 1; min-width: 0; gap: 2px; }
+:where(.device.is-mobile) .m-folder-name { font-size: 16px; font-weight: 600; color: var(--text); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+:where(.device.is-mobile) .m-folder-count { font-size: 13.5px; color: var(--text-muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+:where(.device.is-mobile) .m-folder-chevron { margin-right: 8px; color: var(--text-muted); flex: none; }
+:where(.device.is-mobile) .m-mini-btn {
+    width: 44px; height: 44px; flex: none; border: none; border-radius: 50%;
+    background: transparent; color: var(--text-muted); display: flex; align-items: center; justify-content: center; cursor: pointer;
+  }
+:where(.device.is-mobile) .m-mini-btn:active { background: var(--pressed); }
+/* Page layout on a phone, styled like Samsung Notes pages: A4 sheets as wide as the screen, square corners,
+   no shadow, a thin grey gap between pages, and a "2 / 5" bubble while scrolling */
+.device.is-mobile .app.app .canvas.pages-view {
+  --sn-gap: #e4e4e6;
+  --sn-gap: color-mix(in srgb, var(--paper-text) 11%, var(--paper));
+  padding: 0 0 20px; background: var(--sn-gap);
+}
+.device.is-mobile .app.app .canvas.pages-view .canvas-stack { gap: 8px; align-items: stretch; transform: none; }
+.device.is-mobile .app.app .canvas.pages-view .canvas-page-wrap,
+.device.is-mobile .app.app .canvas.pages-view .canvas-page-wrap.orientation-landscape { width: 100%; max-width: none; flex: none; gap: 0; }
+.device.is-mobile .app.app .canvas.pages-view .page-meta { display: none; }
+.device.is-mobile .app.app .canvas.pages-view .canvas-page.canvas-page {
+  width: 100%; max-width: none; box-sizing: border-box; min-height: auto; aspect-ratio: 210 / 297;
+  padding: 28px 22px; border: none; border-radius: 0; box-shadow: none; outline-offset: -8px; background: var(--paper);
+}
+.device.is-mobile .app.app .canvas.pages-view .canvas-page-wrap.orientation-landscape .canvas-page.canvas-page { aspect-ratio: 297 / 210; }
+.device.is-mobile .app.app .canvas.pages-view .canvas-page.canvas-page.margins-narrow { padding: 16px 14px; }
+.device.is-mobile .app.app .canvas.pages-view .canvas-page.canvas-page.margins-wide { padding: 40px 36px; }
+.device.is-mobile .app.app .canvas.pages-view .canvas-page.is-current { box-shadow: none; border: none; }
+.device.is-mobile .app.app .canvas.pages-view .canvas-rule { display: none; }
+.device.is-mobile .app.app .canvas.pages-view .canvas-title { font-size: 24px; }
+.device.is-mobile .app.app .canvas.pages-view .canvas-input { font-size: 16px; min-height: 0; }
+.device.is-mobile .app.app .canvas.pages-view .new-page-row { display: flex; max-width: none; margin: 16px 0 0; }
+.device.is-mobile .app.app .canvas.pages-view .new-page-btn {
+  width: 44px; height: 44px; padding: 0; justify-content: center; border-radius: 50%; font-size: 0; gap: 0;
+  border: none; background: var(--paper); color: var(--paper-text); box-shadow: 0 1px 3px rgba(0, 0, 0, 0.18);
+}
+.device.is-mobile .app.app .canvas.pages-view .new-page-btn svg { width: 22px; height: 22px; }
+.sn-page-hud { position: sticky; top: 12px; height: 0; z-index: 6; align-self: center; pointer-events: none; }
+.sn-page-hud span {
+  display: inline-block; transform: translateX(-50%); position: relative; left: 50%;
+  padding: 5px 12px; border-radius: 14px; background: rgba(48, 48, 50, 0.94); color: #fff; box-shadow: 0 1px 4px rgba(0, 0, 0, 0.3);
+  font: 500 13px/1.2 var(--font-ui, system-ui), sans-serif; font-variant-numeric: tabular-nums; white-space: nowrap;
+  opacity: 0; transition: opacity 0.25s ease;
+}
+.sn-page-hud.on span { opacity: 1; transition-duration: 0.1s; }
+:where(.device.is-mobile) .m-format-step { font-size: 20px; font-weight: 500; line-height: 20px; display: inline-flex; align-items: flex-start; gap: 1px; }
+/* Find & Replace panel (desktop + mobile) */
+.find-panel { display: flex; flex-direction: column; gap: 6px; padding: 8px 12px; background: var(--panel); color: var(--text); border-bottom: 1px solid var(--border); flex-shrink: 0; }
+.find-row { display: flex; align-items: center; gap: 6px; min-width: 0; }
+.find-row input { flex: 1; min-width: 0; height: 32px; padding: 0 10px; font: inherit; font-size: 14px; color: var(--text); background: var(--bg); border: 1px solid var(--border); border-radius: 6px; }
+.find-row button { display: inline-flex; align-items: center; justify-content: center; min-width: 32px; height: 32px; padding: 0 6px; color: inherit; background: transparent; border: 1px solid transparent; border-radius: 6px; cursor: pointer; font: inherit; font-size: 13px; white-space: nowrap; }
+.find-row button:hover:not(:disabled) { background: var(--hover, rgba(127,127,127,0.15)); }
+.find-row button:disabled { opacity: 0.4; cursor: default; }
+.find-toggle.on { border-color: currentColor; background: rgba(127,127,127,0.18); }
+.find-text-btn { border-color: var(--border) !important; padding: 0 12px !important; }
+.find-count { font-size: 12.5px; color: var(--text-muted); white-space: nowrap; min-width: 4.5em; text-align: right; }
+:where(.device.is-mobile) .find-panel { order: 2; }
+:where(.device.is-mobile) .find-row button { min-width: 40px; height: 40px; }
+:where(.device.is-mobile) .find-row input { height: 40px; font-size: 16px; }
+::highlight(ws-find) { background-color: #ffe066; color: #000; }
+::highlight(ws-find-current) { background-color: #ff9632; color: #000; }
+.dlg-message { white-space: pre-line; }
+.canvas-input img { max-width: 100%; height: auto; }
+.canvas-input table.doc-table { max-width: 100%; }
+/* diary: text on the dotted cover */
+:where(.device.is-mobile) .app.diary .m-tab,
+:where(.device.is-mobile) .app.diary .m-switch-label,
+:where(.device.is-mobile) .app.diary .m-chip { color: rgba(253, 243, 236, 0.9); }
+:where(.device.is-mobile) .app.diary .m-tab.on { color: #fdf3ec; border-bottom-color: #fdf3ec; }
+:where(.device.is-mobile) .app.diary .m-tabs { border-bottom-color: rgba(253, 243, 236, 0.35); }
+:where(.device.is-mobile) .app.diary .m-chip { border-color: rgba(253, 243, 236, 0.35); background: rgba(52, 32, 28, 0.6); }
+:where(.device.is-mobile) .app.diary .m-tab,
+:where(.device.is-mobile) .app.diary .m-switch-label { text-shadow: 0 1px 3px rgba(40, 20, 16, 0.6); }
+:where(.device.is-mobile) .app.diary .m-chip.on { background: #fffaf4; border-color: #fffaf4; color: #5a3d36; box-shadow: none; }
+:where(.device.is-mobile) .app.diary .m-chip-count { background: rgba(253, 243, 236, 0.2); color: #fdf3ec; }
+:where(.device.is-mobile) .app.diary .m-chip.on .m-chip-count { background: rgba(143, 90, 74, 0.16); color: #8f5a4a; }
+:where(.device.is-mobile) .app.diary .m-switch-track { background: rgba(253, 243, 236, 0.35); }
+:where(.device.is-mobile) .app.diary .m-switch.on .m-switch-track { background: #fffaf4; }
+:where(.device.is-mobile) .app.diary .m-switch.on .m-switch-thumb { background: var(--accent); }
+:where(.device.is-mobile) .app.diary .m-folders-title,
+:where(.device.is-mobile) .app.diary .m-back,
+:where(.device.is-mobile) .app.diary .m-section-label { color: #fdf3ec; }
+:where(.device.is-mobile) .app.diary .m-search { background: #fffaf4; }
+:where(.device.is-mobile) .app.diary .note-card-caption { font-family: var(--font-hand); font-size: 19px; }
+/* editor: one surface family, driven entirely by the active theme's tokens */
+:where(.device.is-mobile) .app.app .editor-layout { background: var(--paper); background-image: none; height: 100%; }
+:where(.device.is-mobile) .word-topbar,
+:where(.device.is-mobile) .canvas-status,
+:where(.device.is-mobile) .new-page-row,
+:where(.device.is-mobile) .page-meta,
+:where(.device.is-mobile) .zoom-control { display: none; }
+:where(.device.is-mobile) .word-ribbon { display: none; background: var(--panel); border-bottom: 1px solid var(--border); }
+:where(.device.is-mobile) .word-ribbon.m-open { display: block; max-height: min(42vh, 320px); overflow: auto; order: 2; }
+:where(.device.is-mobile) .word-ribbon-tab,
+:where(.device.is-mobile) .ribbon-collapse-toggle { height: 44px; }
+:where(.device.is-mobile) .ribbon-collapse-toggle { width: 44px; }
+:where(.device.is-mobile) .word-ribbon-body { min-height: 0; }
+:where(.device.is-mobile) .note-card-star::before,
+:where(.device.is-mobile) .note-card-restore::before,
+:where(.device.is-mobile) .note-card-delete::before { content: ""; position: absolute; inset: -4px; }
+:where(.device.is-mobile) .m-chip::before { content: ""; position: absolute; inset: -2px 0; }
+:where(.device.is-mobile) .m-chip { position: relative; }
+/* header */
+:where(.device.is-mobile) .m-word-bar {
+    display: block; order: 1; flex-shrink: 0; position: relative; z-index: 30;
+    background: var(--panel); color: var(--text); border-bottom: 1px solid var(--border);
+    padding: max(10px, var(--safe-top, env(safe-area-inset-top))) 6px 4px;
+    font-family: var(--font-ui);
+  }
+:where(.device.is-mobile) .m-word-title {
+    text-align: center; font-size: 15px; font-weight: 600; line-height: 22px; padding: 0 56px;
+    white-space: nowrap; overflow: hidden; text-overflow: ellipsis; color: var(--text);
+  }
+:where(.device.is-mobile) .app.diary .m-word-title { font-family: var(--font-hand); font-size: 22px; font-weight: 700; line-height: 26px; }
+:where(.device.is-mobile) .m-word-row { display: flex; align-items: center; gap: 0; margin-top: 2px; }
+:where(.device.is-mobile) .m-word-spacer { flex: 1; }
+:where(.device.is-mobile) .m-word-btn {
+    width: 46px; height: 46px; border: none; border-radius: 50%; background: transparent; color: var(--text);
+    display: flex; align-items: center; justify-content: center; cursor: pointer; flex: none;
+  }
+:where(.device.is-mobile) .m-word-row > .m-word-btn:first-child { color: var(--purple-light); }
+:where(.device.is-mobile) .m-word-btn:active { background: var(--pressed); }
+:where(.device.is-mobile) .m-word-btn.on { background: var(--accent-soft-strong); color: var(--purple-light); }
+:where(.device.is-mobile) .m-word-btn svg { stroke-width: 1.7; }
+:where(.device.is-mobile) .m-word-more-wrap { position: relative; flex: none; }
+:where(.device.is-mobile) .m-word-menu {
+    position: absolute; top: 48px; right: 2px; min-width: 214px; padding: 6px;
+    background: var(--menu-bg); color: var(--text); border: 1px solid var(--border-strong);
+    border-radius: 12px; box-shadow: var(--shadow-lg); display: flex; flex-direction: column; z-index: 40;
+  }
+:where(.device.is-mobile) .m-word-menu button {
+    display: flex; align-items: center; gap: 12px; min-height: 44px; padding: 0 12px;
+    border: none; border-radius: 8px; background: transparent; color: inherit; font: inherit; font-size: 15px; cursor: pointer; text-align: left;
+  }
+:where(.device.is-mobile) .m-word-menu button:active { background: var(--pressed); }
+:where(.device.is-mobile) .m-word-find {
+    display: flex; align-items: center; gap: 8px; margin: 6px 6px 4px; padding: 0 6px 0 12px;
+    height: 40px; border-radius: 10px; background: var(--field); border: 1px solid var(--border); color: var(--text-muted);
+  }
+:where(.device.is-mobile) .m-word-find input { flex: 1; min-width: 0; border: none; outline: none; background: transparent; color: var(--text); font: inherit; font-size: 16px; }
+:where(.device.is-mobile) .m-word-find input::placeholder { color: var(--text-muted); opacity: 0.8; }
+:where(.device.is-mobile) .m-word-find button { width: 36px; height: 36px; border: none; border-radius: 50%; background: transparent; color: var(--text-muted); display: flex; align-items: center; justify-content: center; }
+/* page: edge-to-edge sheet in the theme's paper colour */
+:where(.device.is-mobile) .app.app .canvas { order: 3; padding: 0; background: var(--paper); }
+:where(.device.is-mobile) .app.app .canvas-page,
+:where(.device.is-mobile) .app.app .canvas-page.margins-narrow,
+:where(.device.is-mobile) .app.app .canvas-page.margins-wide {
+    padding: 20px 18px 48px; border-radius: 0; box-shadow: none; border: none; max-width: 100%; min-height: 0; background: var(--paper);
+  }
+:where(.device.is-mobile) .app.app .canvas-page::before,
+:where(.device.is-mobile) .app.app .canvas-page::after { display: none; }
+:where(.device.is-mobile) .app.app .canvas-title { font-size: 26px; color: var(--paper-text); }
+:where(.device.is-mobile) .app.diary .canvas-title { font-size: 36px; }
+:where(.device.is-mobile) .app.app .canvas-input { font-size: 17px; min-height: 60vh; color: var(--paper-text); caret-color: var(--accent); }
+:where(.device.is-mobile) .app.app .canvas-input ::selection,
+:where(.device.is-mobile) .app.app .canvas-input::selection { background: var(--accent-soft-strong); }
+:where(.device.is-mobile) .toast { bottom: calc(76px + env(safe-area-inset-bottom)); }
+/* bottom format bar */
+:where(.device.is-mobile) .m-format {
+    order: 4; display: flex; align-items: stretch; flex-shrink: 0; margin: 0;
+    padding: 4px 0 calc(4px + env(safe-area-inset-bottom));
+    background: var(--panel); color: var(--text); border-top: 1px solid var(--border);
+  }
+:where(.device.is-mobile) .m-format-scroll { display: flex; align-items: center; flex: 1; min-width: 0; overflow-x: auto; scrollbar-width: none; padding: 0 4px; }
+:where(.device.is-mobile) .m-format-scroll::-webkit-scrollbar { display: none; }
+:where(.device.is-mobile) .m-format button,
+:where(.device.is-mobile) .m-format-color {
+    flex: 1 0 46px; height: 44px; border: none; border-radius: 10px; background: transparent; color: var(--text);
+    display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 2px; cursor: pointer; position: relative;
+  }
+:where(.device.is-mobile) .m-format button:active,
+:where(.device.is-mobile) .m-format-color:active { background: var(--pressed); }
+:where(.device.is-mobile) .m-format button.on { background: var(--accent-soft-strong); color: var(--purple-light); }
+:where(.device.is-mobile) .m-format .m-format-accent svg { color: var(--purple-light); }
+:where(.device.is-mobile) .m-format-A { font-size: 22px; line-height: 20px; font-weight: 500; }
+:where(.device.is-mobile) .m-format-swatch { display: block; width: 24px; height: 4px; border-radius: 2px; box-shadow: 0 0 0 1px var(--border-strong); }
+:where(.device.is-mobile) .m-format-color input { position: absolute; inset: 0; width: 100%; height: 100%; opacity: 0; cursor: pointer; padding: 0; border: 0; }
+:where(.device.is-mobile) .m-format .m-format-expand { flex: 0 0 44px; margin: 0 2px 0 4px; border-left: 1px solid var(--border-strong); border-radius: 0 10px 10px 0; color: var(--purple-light); }
+:where(.device.is-mobile) .m-format-sep { display: none; }
+
+/* ============ POLISH: list view, selection bar, ribbon, motion ============ */
+/* list view: a proper row (title + one-line preview on the left, date and actions on the right) */
+.device:not(.is-mobile) .card-grid.list { gap: 8px; max-width: 920px; }
+.device:not(.is-mobile) .card-grid.list .note-card {
+  display: grid; grid-template-columns: auto minmax(0, 1fr) auto auto auto; grid-template-rows: auto auto;
+  align-items: center; column-gap: 0; row-gap: 2px; padding: 12px 14px 12px 16px;
+  background: var(--panel); border: 1px solid var(--border); border-left: 3px solid var(--note-accent, var(--accent));
+  border-radius: 12px; transition: box-shadow 0.15s ease, transform 0.15s ease, border-color 0.15s ease;
+}
+.device:not(.is-mobile) .card-grid.list .note-card:hover { background: var(--panel); box-shadow: var(--shadow-md); transform: translateY(-1px); }
+.device:not(.is-mobile) .card-grid.list .note-card.selected { border-color: var(--accent); box-shadow: 0 0 0 2px var(--ring, rgba(99, 102, 241, 0.3)); }
+.device:not(.is-mobile) .card-grid.list .note-card-thumb {
+  grid-column: 2; grid-row: 2; width: auto; height: auto; min-height: 0; aspect-ratio: auto; padding: 0;
+  background: none; border: none; box-shadow: none; transform: none; overflow: hidden;
+}
+.device:not(.is-mobile) .card-grid.list .note-card-thumb::before,
+.device:not(.is-mobile) .card-grid.list .note-card-thumb::after { display: none; }
+.device:not(.is-mobile) .card-grid.list .note-card-snippet {
+  display: block; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+  font-size: 12.5px; line-height: 1.4; color: var(--text-muted); font-family: inherit;
+}
+.device:not(.is-mobile) .card-grid.list .note-card-caption { grid-column: 2; grid-row: 1; justify-self: start; max-width: 100%; text-align: left; font-size: 14.5px; color: var(--text); }
+.device:not(.is-mobile) .card-grid.list .note-card-date { display: block; grid-column: 3; grid-row: 1 / 3; margin-left: 16px; text-align: right; white-space: nowrap; font-size: 12px; color: var(--text-muted); }
+.device:not(.is-mobile) .card-grid.list .note-card-star,
+.device:not(.is-mobile) .card-grid.list .note-card-restore { position: static; grid-column: 4; grid-row: 1 / 3; margin-left: 10px; }
+.device:not(.is-mobile) .card-grid.list .note-card-select,
+.device:not(.is-mobile) .card-grid.list .note-card-delete { position: static; grid-column: 5; grid-row: 1 / 3; margin-left: 8px; }
+.device:not(.is-mobile) .card-grid.list .select-check { position: static; grid-column: 1; grid-row: 1 / 3; margin-right: 12px; }
+
+/* selection bar: follows the theme instead of a fixed black bar */
+.device .app .selection-topbar { background: var(--panel); color: var(--text); border: 1px solid var(--border); }
+.device .app .selection-cancel, .device .app .selection-action { color: var(--text); }
+.device .app .selection-cancel:hover, .device .app .selection-action:hover:not(:disabled) { background: var(--accent-soft, rgba(99, 102, 241, 0.12)); color: var(--accent); }
+.device .app .selection-action:disabled:hover { background: transparent; color: var(--text); }
+.device .app .selection-action.danger:hover:not(:disabled) { background: rgba(239, 68, 68, 0.12); color: #ef4444; }
+.device .app .selection-action.select-all.on { color: var(--accent); }
+
+/* ribbon: visible, themed scroll when the window is narrower than the ribbon */
+.word-ribbon-body, .word-ribbon-tabs { scrollbar-width: thin; scrollbar-color: var(--border-strong) transparent; }
+.word-ribbon-body::-webkit-scrollbar, .word-ribbon-tabs::-webkit-scrollbar { height: 6px; }
+.word-ribbon-body::-webkit-scrollbar-thumb, .word-ribbon-tabs::-webkit-scrollbar-thumb { background: var(--border-strong); border-radius: 6px; }
+
+/* gentle motion between screens and as cards appear */
+@keyframes ws-fade { from { opacity: 0; } to { opacity: 1; } }
+@keyframes ws-rise { from { opacity: 0; transform: translateY(6px); } to { opacity: 1; transform: none; } }
+.home-layout, .editor-layout { animation: ws-fade 0.2s ease; }
+.note-card { animation: ws-rise 0.24s ease backwards; }
+.swipe-wrap:nth-child(2) .note-card { animation-delay: 0.03s; } .swipe-wrap:nth-child(3) .note-card { animation-delay: 0.06s; }
+.swipe-wrap:nth-child(4) .note-card { animation-delay: 0.09s; } .swipe-wrap:nth-child(n+5) .note-card { animation-delay: 0.12s; }
+@media (prefers-reduced-motion: reduce) { .home-layout, .editor-layout, .note-card { animation: none; } .note-card { transition: none; } }
+
+
+/* ============ PHONE: FOLDERS PAGE (compact quick views + one tidy list) ============ */
+.mf-head-tools { display: flex; align-items: center; gap: 8px; }
+.device.is-mobile .mf-head-tools .m-pill-btn { height: 40px; min-width: 40px; padding: 0 16px; justify-content: center; }
+.device.is-mobile .mf-head-tools .mf-add { padding: 0; width: 40px; background: var(--accent); border-color: transparent; color: #fff; }
+.device.is-mobile .mf-head-tools .m-pill-btn[aria-pressed="true"] { background: var(--accent-soft, rgba(99, 102, 241, 0.14)); color: var(--accent); }
+.mf-quick { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
+.mf-quick-item:last-child:nth-child(odd) { grid-column: 1 / -1; }
+.mf-tile {
+  width: 100%; min-height: 54px; display: flex; align-items: center; gap: 10px; padding: 0 14px;
+  background: var(--panel); color: var(--text); border: 1px solid var(--border); border-radius: 14px;
+  font: inherit; text-align: left; cursor: pointer; transition: background-color 0.12s ease, transform 0.12s ease;
+}
+.mf-tile:active { transform: scale(0.98); }
+.mf-tile-icon { display: flex; color: var(--accent); flex: none; }
+.mf-tile-name { font-size: 14.5px; font-weight: 600; }
+.mf-tile-count { margin-left: auto; font-size: 13.5px; color: var(--text-muted); font-variant-numeric: tabular-nums; }
+.mf-list { background: var(--panel); border: 1px solid var(--border); border-radius: 16px; overflow: hidden; }
+.mf-line { display: flex; align-items: stretch; }
+.mf-line + .mf-line { border-top: 1px solid var(--border); }
+.mf-row {
+  flex: 1; min-width: 0; min-height: 52px; display: flex; align-items: center; gap: 12px; padding: 0 16px;
+  background: transparent; border: none; color: var(--text); font: inherit; font-size: 15.5px; text-align: left; cursor: pointer;
+}
+.mf-row:active { background: var(--accent-soft, rgba(99, 102, 241, 0.1)); }
+.mf-name { flex: 1; min-width: 0; font-weight: 550; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.mf-count { font-size: 14px; color: var(--text-muted); font-variant-numeric: tabular-nums; }
+.mf-chevron { color: var(--text-muted); opacity: 0.7; flex: none; }
+.mf-del { width: 54px; display: flex; align-items: center; justify-content: center; border: none; border-left: 1px solid var(--border); background: transparent; color: #ef4444; cursor: pointer; }
+.mf-del:active { background: rgba(239, 68, 68, 0.12); }
+.mf-hint { margin: 2px 6px 0; font-size: 12.5px; color: var(--text-muted); }
+.app.diary .mf-tile, .app.diary .mf-list, .app.diary .mf-row { color: #5a3d36; }
+.app.diary .mf-tile, .app.diary .mf-list { background: #fffaf4; border-color: rgba(107, 66, 58, 0.22); }
+.app.diary .mf-tile-count, .app.diary .mf-count, .app.diary .mf-chevron { color: rgba(90, 61, 54, 0.7); }
+.app.diary .mf-tile-icon { color: #8f5a4a; }
+.app.diary .mf-hint { color: rgba(253, 243, 236, 0.85); }
+
+
+/* ============ DESKTOP SIDEBAR: simpler folders section ============ */
+.rail:not(.collapsed) .folders-header { min-height: 30px; margin-top: 2px; }
+.rail:not(.collapsed) .folders-header .rail-nav-icon { display: none; }
+.rail:not(.collapsed) .folders-header .rail-nav-label { font-size: 11px; font-weight: 650; letter-spacing: 0.08em; text-transform: uppercase; color: var(--text-muted); }
+.rail:not(.collapsed) .folders-header:hover .rail-nav-label { color: var(--text); }
+.folders-header .folder-add-btn { margin-left: auto; width: 24px; height: 24px; border-radius: 8px; display: flex; align-items: center; justify-content: center; border: none; background: var(--accent-soft, rgba(99, 102, 241, 0.14)); color: var(--accent); cursor: pointer; opacity: 1; transition: background-color 0.12s ease, color 0.12s ease; }
+.folders-header .folder-add-btn:hover { background: var(--accent); color: #fff; }
+.app.diary .folders-header .folder-add-btn { background: rgba(143, 90, 74, 0.16); color: #8f5a4a; }
+.app.diary .folders-header .folder-add-btn:hover { background: #8f5a4a; color: #fff; }
+.rail .folder-item .rail-nav-count { font-size: 12px; opacity: 0.75; }
+
+/* ============ BUNNY (CLOUD) THEME ============
+   The painted sky-and-cloud bunny is the backdrop. Palette is sampled from the
+   painting itself: sky #5695c1, cloud #efdfd0, lilac shadow #c8bcbc, grass #3e4746,
+   with the peach rim-light as the second accent. Anything that holds text sits on
+   frosted cream glass so it stays readable over every part of the picture. */
+.shell.theme-cloud {
+  --vb-bg: #fffaf4; --vb-text: #27415e; --vb-muted: rgba(39, 65, 94, 0.72); --vb-border: rgba(63, 105, 150, 0.24);
+  --vb-seg: rgba(63, 105, 150, 0.1); --vb-accent: #3b73ad; --stage-bg: #4a86b6; --bezel: #2c4a6b;
+  font-family: 'Nunito', 'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+}
+
+.app.cloud {
+  --bg: #5695c1;
+  --panel: #fcf7f1;
+  --border: rgba(60, 100, 145, 0.16);
+  --border-strong: rgba(60, 100, 145, 0.3);
+  --text: #27415e;
+  --text-muted: rgba(31, 55, 82, 0.84);
+  --purple: #5b8fc4;
+  --purple-light: #3b6ea8;
+  --cyan: #e49a83;
+  --paper: #fffaf3;
+  --paper-text: #2b3a4d;
+  --folder-1: #4f86c0;
+  --folder-2: #e8957d;
+  --folder-3: #9c8fc4;
+  --folder-4: #7c9a62;
+  --folder-5: #e0b768;
+  --folder-6: #d98aa0;
+  --folder-7: #5fa8aa;
+  --folder-8: #8793b0;
+  --accent: #3b73ad;
+  --accent-hover: #2f6199;
+  --accent-soft: rgba(59, 115, 173, 0.12);
+  --accent-soft-strong: rgba(59, 115, 173, 0.21);
+  --ring: rgba(59, 115, 173, 0.38);
+  --hover: rgba(39, 65, 94, 0.07);
+  --pressed: rgba(39, 65, 94, 0.12);
+  --field: rgba(255, 255, 255, 0.7);
+  --danger: #d1494c;
+  --danger-soft: rgba(209, 73, 76, 0.12);
+  --success: #4c8a5a;
+  --warning: #b3802c;
+  --menu-bg: #fffaf4;
+  --glass: rgba(255, 250, 244, 0.88);
+  --glass-text: #27415e;
+  --bar-bg: #27415e;
+  --bar-text: #f7efe5;
+  --shadow-sm: 0 1px 2px rgba(30, 62, 100, 0.12);
+  --shadow-md: 0 8px 20px -6px rgba(30, 62, 100, 0.28), 0 2px 4px rgba(30, 62, 100, 0.08);
+  --shadow-lg: 0 22px 48px -10px rgba(24, 52, 88, 0.42), 0 4px 10px rgba(24, 52, 88, 0.12);
+  --font-hand: 'Caveat', 'Nunito', cursive;
+  --font-app: 'Nunito', 'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+  --font-ui: var(--font-app);
+  --glass-bg: rgba(255, 250, 244, 0.72);
+  --glass-edge: 1px solid rgba(255, 255, 255, 0.7);
+  --glass-blur: blur(18px) saturate(1.2);
+  color-scheme: light;
+  position: relative;
+  isolation: isolate;
+  background-color: #5695c1;
+}
+
+/* the painting: a pre-blurred copy fills the whole window, the sharp copy sits on top at full height */
+.app.cloud::before,
+.app.cloud::after {
+  content: '';
+  position: absolute;
+  top: 0;
+  height: 100%;
+  pointer-events: none;
+}
+.app.cloud::before {
+  left: 0;
+  width: 100%;
+  z-index: -2;
+  background: #5695c1 url(${cloudBgSoft}) center / cover no-repeat;
+}
+.app.cloud::after {
+  left: 50%;
+  width: 100%;
+  min-width: 100%;
+  z-index: -1;
+  transform: translateX(-50%);
+  background: url(${cloudBg}) center bottom / cover no-repeat;
+}
+/* on a wide window the painting keeps its shape and melts into the soft copy at both sides */
+.device.is-desktop .app.cloud::after {
+  width: auto;
+  min-width: 0;
+  aspect-ratio: 554 / 1200;
+  -webkit-mask-image: linear-gradient(90deg, transparent 0, #000 22%, #000 78%, transparent 100%);
+  mask-image: linear-gradient(90deg, transparent 0, #000 22%, #000 78%, transparent 100%);
+}
+
+.app.cloud ::selection { background: rgba(229, 154, 131, 0.38); }
+.app.cloud :focus-visible { outline-color: var(--accent); }
+
+/* ---- frosted surfaces ---- */
+.app.cloud .rail,
+.app.cloud .word-topbar,
+.app.cloud .word-ribbon,
+.app.cloud .find-panel {
+  background: var(--glass-bg);
+  -webkit-backdrop-filter: var(--glass-blur);
+  backdrop-filter: var(--glass-blur);
+  border-color: rgba(255, 255, 255, 0.7);
+  box-shadow: 0 10px 30px -12px rgba(24, 52, 88, 0.45);
+}
+.app.cloud .word-topbar,
+.app.cloud .word-ribbon { box-shadow: 0 6px 20px -12px rgba(24, 52, 88, 0.4); }
+.app.cloud .rail-edge-toggle { background: #fffaf4; border-color: var(--border-strong); }
+
+.app.cloud .home-main {
+  background: rgba(255, 250, 244, 0.42);
+  -webkit-backdrop-filter: blur(3px) saturate(1.1);
+  backdrop-filter: blur(3px) saturate(1.1);
+  border: var(--glass-edge);
+  border-radius: 24px;
+  padding: 18px 22px 22px;
+  box-shadow: 0 10px 30px -12px rgba(24, 52, 88, 0.45);
+}
+
+/* sparkle after the page title, like the stars in the painting */
+.app.cloud .home-title { font-family: var(--font-hand); font-size: 38px; font-weight: 700; letter-spacing: 0; color: #1f3752; }
+.app.cloud .home-title::after { content: '\\2726'; margin-left: 10px; font-family: var(--font-app); font-size: 24px; color: #e8957d; vertical-align: 8px; }
+.app.cloud .rail-profile-name { font-weight: 800; }
+.app.cloud .folders-header .rail-nav-label { color: #2c4866; }
+.app.cloud .rail-avatar { background: linear-gradient(135deg, #6aa6d4, #3b73ad); color: #fff; }
+.app.cloud .rail-nav-item.active { background: #fffaf4; color: #2a5f96; font-weight: 700; box-shadow: 0 3px 10px -4px rgba(24, 52, 88, 0.45); }
+.app.cloud .rail-nav-item.active .rail-nav-count { color: #2a5f96; opacity: 1; }
+.app.cloud .rail-nav-item:hover { background: var(--hover); }
+.app.cloud .theme-toggle { background: rgba(255, 250, 244, 0.7); border: 1px solid rgba(255, 255, 255, 0.85); }
+.app.cloud .theme-toggle:hover { background: #fffaf4; }
+.app.cloud .theme-toggle .rail-nav-icon { color: #c9694e; }
+
+.app.cloud .topbar-btn,
+.app.cloud .search-bar {
+  background: rgba(255, 252, 248, 0.9);
+  border-color: rgba(60, 100, 145, 0.22);
+  color: var(--text);
+  box-shadow: 0 2px 6px rgba(30, 62, 100, 0.1);
+}
+.app.cloud .topbar-btn:hover { background: #ffffff; }
+.app.cloud .topbar-btn.primary,
+.app.cloud .topbar-btn.active { background: var(--accent); border-color: var(--accent); color: #fff; }
+.app.cloud .breadcrumb,
+.app.cloud .sort-label,
+.app.cloud .sort-dir,
+.app.cloud .breadcrumb-link,
+.app.cloud .breadcrumb-sep,
+.app.cloud .empty-state { color: #1f3752; }
+.app.cloud .sort-divider { color: rgba(31, 55, 82, 0.4); }
+.app.cloud .breadcrumb-current { color: #14283f; font-weight: 700; }
+.app.cloud .empty-state-title { color: var(--text); }
+
+/* note cards: little cream sheets with a peach pin-stripe, lifting on hover */
+.app.cloud .note-card-thumb {
+  background: rgba(255, 251, 246, 0.94);
+  border: 1px solid rgba(255, 255, 255, 0.85);
+  border-radius: 18px;
+  box-shadow: 0 12px 24px -12px rgba(24, 52, 88, 0.5), 0 2px 4px rgba(24, 52, 88, 0.08);
+}
+.app.cloud .note-card:hover .note-card-thumb,
+.app.cloud .note-card.selected .note-card-thumb {
+  transform: translateY(-3px);
+  border-color: rgba(229, 154, 131, 0.8);
+  box-shadow: 0 18px 30px -12px rgba(24, 52, 88, 0.55), 0 2px 4px rgba(24, 52, 88, 0.08);
+}
+.app.cloud .note-card-caption { color: #14283f; font-weight: 700; }
+.app.cloud .note-card-date { color: #1f3752; font-weight: 600; }
+.app.cloud .note-card-snippet { color: #3b4c61; }
+
+.app.cloud .fab-new-note {
+  background: linear-gradient(135deg, #3f7db7, #2c5f96);
+  border: 1px solid rgba(255, 255, 255, 0.45);
+  color: #fff;
+  box-shadow: 0 12px 26px -8px rgba(24, 52, 88, 0.65);
+}
+.app.cloud .fab-new-note:hover { background: linear-gradient(135deg, #4a88c2, #346ba3); }
+.app.cloud .kebab-dropdown,
+.app.cloud .card-submenu { background: var(--menu-bg); color: var(--text); border-color: var(--border-strong); box-shadow: var(--shadow-lg); }
+
+/* ---- editor: the page floats over the painting ---- */
+.app.cloud .editor-layout,
+.app.cloud .canvas,
+.app.cloud .canvas.pages-view { background: transparent; }
+.app.cloud .canvas-page {
+  background: var(--paper);
+  border: 1px solid rgba(255, 255, 255, 0.9);
+  border-radius: 18px;
+  box-shadow: 0 22px 50px -14px rgba(20, 46, 80, 0.55), 0 3px 8px rgba(20, 46, 80, 0.1);
+}
+.app.cloud .canvas-page.is-current { border-color: #fff; box-shadow: 0 22px 50px -14px rgba(20, 46, 80, 0.55), 0 0 0 3px rgba(229, 154, 131, 0.55); }
+.app.cloud .canvas-title { font-family: var(--font-hand); font-size: 40px; font-weight: 700; color: #1f3752; }
+
+/* text that sits on the painting rather than on the page gets its own frosted strip */
+.app.cloud .page-meta,
+.app.cloud .canvas-status {
+  color: var(--text-muted);
+  background: rgba(255, 250, 244, 0.78);
+  -webkit-backdrop-filter: blur(12px);
+  backdrop-filter: blur(12px);
+  border: var(--glass-edge);
+  border-radius: 12px;
+  padding: 5px 12px;
+  box-shadow: 0 6px 16px -10px rgba(24, 52, 88, 0.5);
+}
+.app.cloud .canvas-status { padding: 8px 14px; margin-top: 12px; }
+.app.cloud .canvas-status-sep { background: var(--border-strong); }
+.app.cloud .canvas-status-btn.active { background: var(--accent-soft-strong); color: var(--accent); }
+.app.cloud .zoom-slider { accent-color: var(--accent); }
+.app.cloud .new-page-btn {
+  color: var(--text);
+  background: rgba(255, 250, 244, 0.78);
+  border-color: rgba(255, 255, 255, 0.75);
+}
+.app.cloud .new-page-btn:hover { background: #fffaf4; border-color: #e49a83; color: #b4573d; }
+.app.cloud .word-ribbon-tab.active { color: var(--accent); border-bottom-color: #e49a83; }
+.app.cloud .word-ribbon-tab-file,
+.app.cloud .word-share-btn,
+.app.cloud .word-topbar-avatar { background: var(--accent); }
+.app.cloud .word-ribbon-tab-file:hover { background: var(--accent-hover); }
+
+/* ---- phone layout ---- */
+.device.is-mobile .app.cloud .home-main {
+  background: transparent;
+  -webkit-backdrop-filter: none;
+  backdrop-filter: none;
+  border: none;
+  border-radius: 0;
+  box-shadow: none;
+  padding: max(8px, var(--safe-top, env(safe-area-inset-top))) 16px calc(100px + env(safe-area-inset-bottom));
+}
+/* tabs become a frosted segmented control */
+.device.is-mobile .app.cloud .m-tabs {
+  gap: 4px;
+  padding: 4px;
+  border-bottom: none;
+  border-radius: 16px;
+  background: rgba(255, 250, 244, 0.6);
+  border: var(--glass-edge);
+  -webkit-backdrop-filter: blur(12px);
+  backdrop-filter: blur(12px);
+  box-shadow: 0 6px 16px -10px rgba(24, 52, 88, 0.5);
+}
+.device.is-mobile .app.cloud .m-tab { height: 40px; margin: 0; border: none; border-radius: 12px; color: var(--text-muted); font-weight: 700; }
+.device.is-mobile .app.cloud .m-tab.on { background: #fffaf4; color: var(--accent); box-shadow: 0 2px 8px rgba(24, 52, 88, 0.18); }
+.device.is-mobile .app.cloud .m-icon-btn { background: #fffaf4; border-color: rgba(255, 255, 255, 0.8); box-shadow: 0 4px 12px -4px rgba(24, 52, 88, 0.4); }
+.device.is-mobile .app.cloud .m-search { background: rgba(255, 252, 248, 0.92); border-color: rgba(255, 255, 255, 0.85); box-shadow: 0 4px 12px -6px rgba(24, 52, 88, 0.4); }
+.device.is-mobile .app.cloud .m-switch {
+  padding: 0 12px;
+  border-radius: 12px;
+  background: rgba(255, 250, 244, 0.72);
+  border: var(--glass-edge);
+  -webkit-backdrop-filter: blur(10px);
+  backdrop-filter: blur(10px);
+}
+.device.is-mobile .app.cloud .m-switch-label { color: var(--text); }
+.device.is-mobile .app.cloud .m-switch-track { background: rgba(39, 65, 94, 0.28); }
+.device.is-mobile .app.cloud .m-switch.on .m-switch-track { background: var(--accent); }
+.device.is-mobile .app.cloud .m-chip {
+  background: rgba(255, 250, 244, 0.8);
+  border-color: rgba(255, 255, 255, 0.85);
+  color: var(--text);
+  box-shadow: 0 3px 8px -4px rgba(24, 52, 88, 0.4);
+}
+.device.is-mobile .app.cloud .m-chip.on { background: #1f3752; border-color: #1f3752; color: #fff; box-shadow: 0 6px 14px -6px rgba(14, 32, 56, 0.8); }
+.device.is-mobile .app.cloud .m-chip-add { background: rgba(255, 250, 244, 0.55); border-style: dashed; border-color: rgba(39, 65, 94, 0.4); color: var(--text); box-shadow: none; }
+.device.is-mobile .app.cloud .note-card,
+.device.is-mobile .app.cloud .card-grid.list .note-card {
+  background: rgba(255, 251, 246, 0.9);
+  -webkit-backdrop-filter: blur(8px);
+  backdrop-filter: blur(8px);
+  border: 1px solid rgba(255, 255, 255, 0.85);
+  border-radius: 18px;
+  box-shadow: 0 10px 22px -12px rgba(24, 52, 88, 0.55);
+}
+.device.is-mobile .app.cloud .note-card.selected { border-color: var(--accent); box-shadow: 0 0 0 3px var(--ring); }
+.device.is-mobile .app.cloud .note-card-caption { font-size: 16.5px; font-weight: 700; color: var(--text); }
+.device.is-mobile .app.cloud .note-card-star.on { background: rgba(229, 154, 131, 0.25); }
+.device.is-mobile .app.cloud .empty-state { color: var(--text); background: rgba(255, 250, 244, 0.72); border-radius: 20px; margin: 8px 0; }
+
+/* folders screen */
+.device.is-mobile .app.cloud .m-back,
+.device.is-mobile .app.cloud .m-folders-title,
+.device.is-mobile .app.cloud .m-section-label,
+.device.is-mobile .app.cloud .mf-hint { color: var(--text); }
+.device.is-mobile .app.cloud .m-folders-head,
+.device.is-mobile .app.cloud .m-section-label,
+.device.is-mobile .app.cloud .mf-hint {
+  background: rgba(255, 250, 244, 0.7);
+  -webkit-backdrop-filter: blur(10px);
+  backdrop-filter: blur(10px);
+  border-radius: 14px;
+  padding: 8px 12px;
+}
+.device.is-mobile .app.cloud .m-folders-title { font-family: var(--font-hand); font-size: 32px; letter-spacing: 0; }
+.device.is-mobile .app.cloud .m-folder-item,
+.device.is-mobile .app.cloud .mf-tile,
+.device.is-mobile .app.cloud .mf-list { background: rgba(255, 251, 246, 0.9); border-color: rgba(255, 255, 255, 0.85); box-shadow: 0 8px 18px -12px rgba(24, 52, 88, 0.5); }
+
+/* editor: frosted bars, and the sheet floats with the painting showing around it */
+.device.is-mobile .app.cloud .m-word-bar,
+.device.is-mobile .app.cloud .m-format,
+.device.is-mobile .app.cloud .word-ribbon.m-open {
+  background: var(--glass-bg);
+  -webkit-backdrop-filter: var(--glass-blur);
+  backdrop-filter: var(--glass-blur);
+  border-color: rgba(255, 255, 255, 0.7);
+}
+.device.is-mobile .app.cloud .canvas { padding: 10px 10px 14px; background: transparent; }
+.device.is-mobile .app.cloud .canvas-page,
+.device.is-mobile .app.cloud .canvas-page.margins-narrow,
+.device.is-mobile .app.cloud .canvas-page.margins-wide {
+  border-radius: 20px;
+  border: 1px solid rgba(255, 255, 255, 0.9);
+  box-shadow: 0 16px 34px -12px rgba(20, 46, 80, 0.55);
+}
+.device.is-mobile .app.cloud .canvas-title { font-family: var(--font-hand); font-size: 36px; font-weight: 700; color: #1f3752; }
+.device.is-mobile .app.cloud .m-word-title { font-family: var(--font-hand); font-size: 24px; font-weight: 700; color: #1f3752; }
+.device.is-mobile .app.cloud .m-format button.on,
+.device.is-mobile .app.cloud .m-word-btn.on { background: var(--accent-soft-strong); color: var(--accent); }
+.device.is-mobile .app.cloud .m-word-row > .m-word-btn:first-child { color: var(--accent); }
+.device.is-mobile .app.cloud .m-word-menu { background: var(--menu-bg); }
+
+/* ---- folder pills: one hue per folder, same recipe in every theme ----
+   --chip is set inline from the folder's own colour (the theme's --folder-N token), so the
+   pills follow the theme palette and stay in step with the colours used elsewhere.
+   Resting pill = soft tint + hue border + colour dot; selected pill = deep shade of the hue
+   with white text (>= 4.5:1 for every theme colour). */
+.device.is-mobile .app {
+  --chip-neutral: #8a93a6;
+  --chip-base: var(--panel);
+  --chip-text: var(--text);
+}
+.device.is-mobile .app.diary { --chip-base: rgba(52, 32, 28, 0.72); --chip-text: rgba(253, 243, 236, 0.96); }
+.device.is-mobile .app.cloud { --chip-base: rgba(255, 250, 244, 0.86); }
+.device.is-mobile .app .m-chip:not(.m-chip-add) {
+  background: color-mix(in srgb, var(--chip, var(--accent)) 17%, var(--chip-base));
+  border-color: color-mix(in srgb, var(--chip, var(--accent)) 46%, var(--chip-base));
+  color: var(--chip-text);
+  box-shadow: none;
+  height: 40px;
+  max-width: 72vw;
+}
+.device.is-mobile .app .m-chip:not(.m-chip-add).on {
+  background: color-mix(in srgb, var(--chip, var(--accent)) 50%, #0b1226);
+  border-color: color-mix(in srgb, var(--chip, var(--accent)) 50%, #0b1226);
+  color: #fff;
+  box-shadow: 0 6px 14px -8px color-mix(in srgb, var(--chip, var(--accent)) 70%, #000);
+}
+.device.is-mobile .app .m-chip-dot {
+  flex: none; width: 9px; height: 9px; border-radius: 50%;
+  background: var(--chip, var(--accent));
+  box-shadow: 0 0 0 1.5px color-mix(in srgb, var(--chip, var(--accent)) 28%, transparent);
+}
+.device.is-mobile .app .m-chip.on .m-chip-dot { background: #fff; box-shadow: none; }
+.device.is-mobile .app .m-chip-label { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.device.is-mobile .app .m-chip:not(.m-chip-add) .m-chip-count {
+  background: color-mix(in srgb, var(--chip, var(--accent)) 28%, transparent);
+  color: inherit;
+}
+.device.is-mobile .app .m-chip:not(.m-chip-add).on .m-chip-count { background: rgba(255, 255, 255, 0.24); color: #fff; }
+.device.is-mobile .app .m-chip:focus-visible { outline: 2px solid var(--chip, var(--accent)); outline-offset: 3px; }
+.device.is-mobile .app.diary .m-chip:not(.m-chip-add).on {
+  background: #fffaf4; border-color: var(--chip, var(--accent)); color: #5a3d36;
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--chip, var(--accent)) 55%, transparent);
+}
+.device.is-mobile .app.diary .m-chip.on .m-chip-dot { background: var(--chip, var(--accent)); }
+.device.is-mobile .app.diary .m-chip:not(.m-chip-add).on .m-chip-count { background: color-mix(in srgb, var(--chip, var(--accent)) 26%, transparent); color: #5a3d36; }
+@media (prefers-reduced-motion: reduce) { .device.is-mobile .app .m-chip { transition: none; } .device.is-mobile .app .m-chip:active { transform: none; } }
+
+/* ---- phone editor: ribbon as a bottom sheet above the quick-format bar (like Word mobile) ---- */
+.device.is-mobile .word-ribbon.m-open {
+  display: flex; flex-direction: column; order: 4; flex: none; max-height: min(46vh, 340px); overflow: hidden;
+  border-top: 1px solid var(--border-strong); border-bottom: none; border-radius: 16px 16px 0 0;
+  box-shadow: 0 -10px 28px -12px rgba(0, 0, 0, 0.35); position: relative; z-index: 20;
+}
+.device.is-mobile .word-ribbon.m-open .word-ribbon-tabs { flex: none; display: flex; overflow-x: auto; scrollbar-width: none; scroll-snap-type: x proximity; }
+.device.is-mobile .word-ribbon.m-open .word-ribbon-tabs::-webkit-scrollbar { display: none; }
+.device.is-mobile .word-ribbon.m-open .word-ribbon-tab { flex: none; padding: 0 14px; scroll-snap-align: start; font-size: 14px; }
+.device.is-mobile .word-ribbon.m-open .ribbon-collapse-toggle { order: -1; flex: none; width: 44px; margin: 0; }
+.device.is-mobile .word-ribbon.m-open .word-ribbon-body { flex: 1; min-height: 0; overflow: auto; -webkit-overflow-scrolling: touch; padding-bottom: 6px; }
+.device.is-mobile .word-ribbon.m-open .ribbon-btn { min-height: 44px; min-width: 44px; }
+.device.is-mobile .word-ribbon.m-open .ribbon-group-content-flow { flex-wrap: wrap; }
+.device.is-mobile .m-word-title { background: none; border: none; font: inherit; width: 100%; cursor: pointer; }
+.device.is-mobile .m-word-title:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; border-radius: 8px; }
+.device.is-mobile .m-word-menu { max-height: calc(100dvh - 120px); overflow-y: auto; }
+
+
+/* ============ PHONE: swipe rows ============ */
+.swipe-wrap { display: contents; }
+.swipe-act { display: none; }
+.device.is-mobile .swipe-wrap { display: block; position: relative; overflow: hidden; border-radius: 16px; }
+.device.is-mobile .swipe-wrap .note-card { position: relative; z-index: 1; touch-action: pan-y; transition: translate 0.22s cubic-bezier(0.2, 0.8, 0.2, 1); will-change: translate; }
+.device.is-mobile .swipe-act {
+  display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 3px; position: absolute; top: 0; bottom: 0; width: 92px;
+  border: none; color: #fff; font: inherit; font-size: 12px; font-weight: 600; cursor: pointer;
+}
+.device.is-mobile .swipe-act { visibility: hidden; }
+.device.is-mobile .swipe-wrap[data-dir="left"] .swipe-del, .device.is-mobile .swipe-wrap[data-dir="right"] .swipe-fav { visibility: visible; }
+.device.is-mobile .swipe-del { right: 0; width: 100%; padding: 0 0 0 calc(100% - 92px); background: #dc2626; transition: background 0.15s ease; }
+.device.is-mobile .swipe-del svg { transition: transform 0.15s ease; }
+.device.is-mobile .swipe-armed { display: none; text-align: center; line-height: 1.2; }
+.device.is-mobile .swipe-wrap[data-armed] .swipe-del { background: #b91c1c; }
+.device.is-mobile .swipe-wrap[data-armed] .swipe-del svg { transform: scale(1.3); }
+.device.is-mobile .swipe-wrap[data-armed] .swipe-idle { display: none; }
+.device.is-mobile .swipe-wrap[data-armed] .swipe-armed { display: block; }
+.device.is-mobile .toast.undo-toast { display: flex; align-items: center; gap: 14px; width: min(92vw, 420px); max-width: none; padding: 10px 10px 10px 16px; }
+.undo-toast > span { flex: 1; min-width: 0; display: flex; flex-direction: column; }
+.undo-toast strong { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 600; }
+.undo-toast small { opacity: 0.8; font-size: 12px; }
+.undo-toast button { flex: none; min-height: 40px; padding: 0 16px; border: 1px solid currentColor; border-radius: 10px; background: none; color: inherit; font: inherit; font-weight: 700; cursor: pointer; }
+.device.is-mobile .swipe-fav { left: 0; width: 100%; padding: 0 calc(100% - 92px) 0 0; background: #f59e0b; transition: background 0.15s ease; }
+.device.is-mobile .swipe-fav svg { transition: transform 0.15s ease; }
+.device.is-mobile .swipe-wrap[data-armed] .swipe-fav { background: #d97706; }
+.device.is-mobile .swipe-wrap[data-armed] .swipe-fav svg { transform: scale(1.3); }
+
+/* ============ PHONE: slim writing screen (Samsung Notes style) ============ */
+.device.is-mobile .app.app .m-word-bar { padding: max(2px, env(safe-area-inset-top)) 4px 2px; }
+.device.is-mobile .app.app .m-word-row { margin-top: 0; min-height: 48px; }
+.device.is-mobile .app.app .m-word-btn { width: 42px; height: 42px; }
+.device.is-mobile .app.app .m-word-title { flex: 1 1 auto; min-width: 0; width: auto; text-align: left; padding: 0 8px; font-size: 16px; line-height: 24px; font-weight: 600; background: none; border: none; cursor: pointer; color: var(--text); font-family: inherit; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.device.is-mobile .app.diary .m-word-title, .device.is-mobile .app.cloud .m-word-title { font-family: var(--font-hand); font-size: 21px; line-height: 26px; }
+.device.is-mobile .app.cloud .m-word-title { color: #1f3752; }
+.device.is-mobile .app.app .m-word-menu { top: 46px; }
+/* more room to write: tighter sheet, smaller in-page title, no accent rule */
+.device.is-mobile .app.app .canvas-rule { display: none; }
+.device.is-mobile .app.app:not(.pages-view):not(.word-layout) .canvas-page,
+.device.is-mobile .app.app:not(.pages-view):not(.word-layout) .canvas-page.margins-narrow,
+.device.is-mobile .app.app:not(.pages-view):not(.word-layout) .canvas-page.margins-wide { padding-top: 12px; padding-left: 16px; padding-right: 16px; }
+.device.is-mobile .app.app:not(.pages-view):not(.word-layout) .canvas-title { font-size: 22px; line-height: 1.25; margin-bottom: 6px; }
+.device.is-mobile .app.diary:not(.pages-view):not(.word-layout) .canvas-title, .device.is-mobile .app.cloud:not(.pages-view):not(.word-layout) .canvas-title { font-size: 28px; }
+.device.is-mobile .app.cloud .canvas { padding: 6px 6px 8px; }
+
+
+/* ============ ENTRIES PAGE ============ */
+.view-toggle { display: inline-flex; padding: 3px; gap: 2px; border-radius: 12px; background: var(--accent-soft, rgba(99, 102, 241, 0.1)); border: 1px solid var(--border); }
+.view-toggle button { width: 32px; height: 28px; display: flex; align-items: center; justify-content: center; border: none; border-radius: 9px; background: transparent; color: var(--text-muted); cursor: pointer; transition: background-color 0.12s ease, color 0.12s ease; }
+.view-toggle button:hover { color: var(--text); }
+.view-toggle button.on { background: var(--panel); color: var(--accent); box-shadow: 0 1px 3px rgba(0, 0, 0, 0.18); }
+.app.diary .view-toggle { background: rgba(107, 66, 58, 0.12); }
+.app.diary .view-toggle button { color: rgba(90, 61, 54, 0.75); }
+.app.diary .view-toggle button.on { background: #fffaf4; color: #8f5a4a; }
+
+.home-subrow { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin: 2px 0 14px; }
+.home-subtitle { font-size: 13.5px; color: var(--text-muted); font-variant-numeric: tabular-nums; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.app.diary .home-subtitle { color: rgba(253, 243, 236, 0.9); }
+.home-subrow .sort-header { margin: 0; }
+.device.is-mobile .view-toggle, .device.is-mobile .home-subrow { display: none; }
+
+/* desktop cards: quieter star, ellipsis titles, folder + date underneath, faded preview */
+.device:not(.is-mobile) .card-grid:not(.list) .note-card-thumb { position: relative; overflow: hidden; }
+.device:not(.is-mobile) .card-grid:not(.list) .note-card-snippet {
+  display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 7; overflow: hidden; line-height: 1.55;
+  -webkit-mask-image: linear-gradient(#000 62%, transparent); mask-image: linear-gradient(#000 62%, transparent);
+}
+.device:not(.is-mobile) .card-grid:not(.list) .note-card-caption { display: block; width: 100%; max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; text-align: left; }
+.device:not(.is-mobile) .card-grid .caption-star { display: none; }
+.device:not(.is-mobile) .card-grid:not(.list) .note-card-date { display: none; }
+.device:not(.is-mobile) .card-grid:not(.list) .m-card-sub { display: block; margin-top: 3px; font-size: 12px; line-height: 1.3; color: var(--text-muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.app.diary .device:not(.is-mobile) .card-grid:not(.list) .m-card-sub, .device:not(.is-mobile) .app.diary .card-grid:not(.list) .m-card-sub { color: rgba(253, 243, 236, 0.85); }
+.device:not(.is-mobile) .card-grid:not(.list) .note-card-star {
+  top: 10px; right: 10px; left: auto; width: 28px; height: 28px; border-radius: 50%; display: flex; align-items: center; justify-content: center;
+  background: var(--panel); border: 1px solid var(--border); color: var(--text-muted); box-shadow: 0 1px 4px rgba(0, 0, 0, 0.12);
+  opacity: 0; transform: scale(0.9); transition: opacity 0.14s ease, transform 0.14s ease, color 0.12s ease; z-index: 3;
+}
+.device:not(.is-mobile) .card-grid:not(.list) .note-card:hover .note-card-star,
+.device:not(.is-mobile) .card-grid:not(.list) .note-card-star:focus-visible,
+.device:not(.is-mobile) .card-grid:not(.list) .note-card-star.on { opacity: 1; transform: none; }
+.device:not(.is-mobile) .card-grid:not(.list) .note-card-star.on { color: #f59e0b; }
+.device:not(.is-mobile) .app:not(.diary) .card-grid:not(.list) .note-card-thumb { border-top: 3px solid var(--note-accent, var(--accent)); }
+.device .card-grid .caption-lock { display: inline-flex; vertical-align: middle; margin-left: 6px; }
+.device:not(.is-mobile) .card-grid:not(.list) .note-card:hover .note-card-thumb { box-shadow: var(--shadow-md); }
+
+/* phone rows: titles truncate before the button, no double star, room for the New entry button */
+.device.is-mobile .card-grid .note-card-caption { display: block; max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.device.is-mobile .card-grid .caption-star { display: none; }
+.device.is-mobile .card-grid { padding-bottom: 96px; }
+
+
+/* ============ delete page + bottom undo/redo ============ */
+.page-remove-btn { display: inline-flex; align-items: center; gap: 5px; }
+.page-remove-btn:hover, .page-remove-btn:focus-visible { color: var(--danger); background: var(--danger-soft); }
+/* touch screens have no hover, so the delete button is always there, just quiet */
+@media (hover: none) { .page-remove-btn { opacity: 1; } }
+.ribbon-btn:disabled { opacity: 0.4; cursor: default; }
+.m-word-menu button.danger { color: var(--danger); }
+
+.status-history { display: flex; align-items: center; gap: 2px; }
+.status-history .canvas-status-btn:disabled { opacity: 0.35; cursor: default; background: transparent; }
+
+.m-format-history {
+  flex: none; display: flex; align-items: center;
+  border-right: 1px solid var(--border);
+}
+.m-format-history button {
+  width: 44px; height: 44px; display: flex; align-items: center; justify-content: center;
+  border: none; background: transparent; color: var(--text); cursor: pointer;
+}
+.m-format-history button:active { background: var(--pressed); }
+
+/* ============ zoom on touch screens ============ */
+.canvas { touch-action: pan-x pan-y; }
+.zoom-hud {
+  position: absolute; top: 14px; left: 50%; transform: translateX(-50%); z-index: 30;
+  padding: 6px 14px; border-radius: var(--r-pill, 999px);
+  background: var(--text); color: var(--bg); box-shadow: var(--shadow-md);
+  font-size: 13px; font-weight: 600; font-variant-numeric: tabular-nums; pointer-events: none;
+  animation: zoom-hud-in 0.12s ease-out;
+}
+@keyframes zoom-hud-in { from { opacity: 0; transform: translate(-50%, -4px); } to { opacity: 1; transform: translateX(-50%); } }
+.canvas { position: relative; }
+
+.m-word-menu .m-word-menu-zoom {
+  display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 4px 6px 4px 14px;
+}
+.m-word-menu .m-word-menu-zoom > span { display: flex; align-items: center; gap: 12px; }
+.m-word-menu .m-word-menu-zoom > div { display: flex; align-items: center; gap: 2px; }
+.m-word-menu .m-word-menu-zoom button {
+  width: 38px; min-width: 0; height: 38px; padding: 0; justify-content: center; border-radius: 10px;
+}
+.m-word-menu .m-word-menu-zoom button.zoom-reset { width: auto; min-width: 56px; padding: 0 6px; font-size: 13.5px; font-weight: 600; font-variant-numeric: tabular-nums; }
+.m-word-menu .m-word-menu-zoom button:disabled { opacity: 0.35; }
+
+/* ============ PHONE EDITOR: slimmer top + friendlier writing surface ============ */
+/* The shell already pads for the status bar (and hands children --safe-top: 0px), so the header must not
+   add the inset a second time: that doubled the gap above the toolbar. */
+.device.is-mobile .app.app .m-word-bar { padding: 0 4px; }
+.device.is-mobile .app.app .m-word-row { margin-top: 0; min-height: 44px; }
+.device.is-mobile .app.app .m-word-btn { width: 40px; height: 40px; }
+.device.is-mobile .app.app .m-word-menu { top: 42px; }
+/* the entry's title lives in the page itself, so the bar shows save status instead of repeating it */
+.device.is-mobile .app.app .m-word-status {
+  flex: 1 1 auto; min-width: 0; height: 40px; display: flex; align-items: center; gap: 7px; padding: 0 8px;
+  border: none; background: none; cursor: pointer; text-align: left;
+  font: 500 12.5px/1 var(--font-ui); letter-spacing: 0.01em; color: var(--text-muted);
+}
+.m-word-dot { width: 7px; height: 7px; border-radius: 50%; flex: none; background: var(--success, #34d399); transition: background 0.2s; }
+.m-word-dot.unsaved { background: var(--warning, #fbbf24); }
+/* the sheet fills the space between the header and the toolbar instead of a fixed 60vh, so a blank page is one big tap target */
+.device.is-mobile .app.app:not(.pages-view):not(.word-layout) .canvas-stack,
+.device.is-mobile .app.app:not(.pages-view):not(.word-layout) .canvas-page-wrap { flex: 1 0 auto; }
+.device.is-mobile .app.app:not(.pages-view):not(.word-layout) .canvas-page { display: flex; flex-direction: column; flex: 1 0 auto; }
+.device.is-mobile .app.app:not(.pages-view):not(.word-layout) .canvas-input { flex: 1 0 auto; min-height: 40vh; }
+/* empty page: say where to type */
+.device.is-mobile .app.app .canvas-input { position: relative; }
+.device.is-mobile .app.app .canvas-input[contenteditable="true"]:empty::before { content: 'Start writing…'; position: absolute; left: 0; top: 0; color: var(--text-muted); opacity: 0.7; pointer-events: none; }
+.device.is-mobile .app.app .canvas-input[contenteditable="true"]:has(> br:only-child)::before { content: 'Start writing…'; position: absolute; left: 0; top: 0; color: var(--text-muted); opacity: 0.7; pointer-events: none; }
+
+/* ============ BUTTON FEEDBACK: pressed, switched on, switched off ============ */
+.app button { -webkit-tap-highlight-color: transparent; touch-action: manipulation; }
+.ribbon-btn, .canvas-status-btn, .word-icon-btn, .style-swatch, .m-format button, .m-format-history button, .m-word-btn {
+  transition: background-color 0.12s ease, color 0.12s ease, border-color 0.12s ease, transform 0.08s ease, box-shadow 0.12s ease;
+}
+/* pressed: the button dips in for a moment */
+.ribbon-btn:active:not(:disabled), .canvas-status-btn:active:not(:disabled), .word-icon-btn:active:not(:disabled),
+.style-swatch:active, .m-format button:active:not(:disabled), .m-format-history button:active:not(:disabled), .m-word-btn:active:not(:disabled) {
+  transform: scale(0.92);
+  background: var(--pressed);
+}
+/* on: bold / italic / lists / alignment that apply to the text under the cursor */
+.ribbon-btn.on, .ribbon-btn[aria-pressed="true"] {
+  background: var(--accent-soft-strong);
+  color: var(--accent);
+  border-color: color-mix(in srgb, var(--accent) 50%, transparent);
+  box-shadow: inset 0 -2px 0 var(--accent);
+}
+.ribbon-btn.on:hover, .ribbon-btn[aria-pressed="true"]:hover { background: var(--accent-soft-strong); }
+.m-format button.on { background: var(--accent-soft-strong); color: var(--accent); box-shadow: inset 0 -2px 0 var(--accent); }
+/* off: nothing to do, so the button turns light grey and stops reacting (Undo / Redo, Cut / Copy ...) */
+.ribbon-btn:disabled, .canvas-status-btn:disabled, .m-format-history button:disabled, .m-format button:disabled, .word-icon-btn:disabled {
+  opacity: 1;
+  color: rgba(140, 146, 158, 0.5) !important;
+  color: color-mix(in srgb, var(--text) 26%, transparent) !important;
+  background: transparent !important;
+  border-color: transparent !important;
+  box-shadow: none !important;
+  transform: none !important;
+  cursor: default;
+}
+/* parts of the ribbon that don't apply while an entry is locked or in reading view */
+.ribbon-group[inert] { opacity: 0.4; filter: grayscale(1); }
+
+
+/* collapsed ribbon opened by clicking a tab: floats over the page until you click away */
+.word-ribbon.peek { position: relative; z-index: 40; }
+.word-ribbon.peek .word-ribbon-body {
+  position: absolute; top: 100%; left: 0; right: 0;
+  background: var(--panel); border-bottom: 1px solid var(--border);
+  box-shadow: 0 10px 20px rgba(0, 0, 0, 0.22);
+}
+
+/* phone: the entry title lives in the top bar, like Samsung Notes */
+.device.is-mobile .app.app .m-word-title {
+  flex: 1 1 auto; width: 0; min-width: 0; height: 40px; padding: 0 8px;
+  border: none; background: none; outline: none; color: var(--text);
+  font-size: 19px; font-weight: 600; text-overflow: ellipsis;
+}
+.device.is-mobile .app.cloud .m-word-title { font-size: 24px; font-weight: 700; color: #1f3752; }
+.device.is-mobile .app.diary .m-word-title { font-family: var(--font-hand); font-size: 26px; }
+.device.is-mobile .m-word-title::placeholder { color: var(--text-muted); opacity: 0.8; }
+.m-word-lock { flex: none; color: var(--text-muted); }
+/* hidden on screen only, so printing still includes the title */
+@media screen {
+  .device.is-mobile .app.app .canvas-page .canvas-title,
+  .device.is-mobile .app.app .canvas-page .canvas-rule { display: none; }
+}
+
+/* ============ LOADING SCREEN (bunny) ============ */
+.splash { position: fixed; inset: 0; z-index: 9999; overflow: hidden; background: #fffaf3; color: #27415e; font-family: 'Nunito', sans-serif; transition: opacity 0.35s ease; }
+.splash.fade { opacity: 0; pointer-events: none; }
+.splash-logo { position: absolute; inset: 0; display: flex; align-items: center; justify-content: center; gap: 12px; font-size: 30px; font-weight: 800; transition: opacity 0.3s ease; }
+.splash:not(.logo) .splash-logo { opacity: 0; }
+.splash-text { position: absolute; top: 14%; left: 0; right: 0; margin: 0; text-align: center; font-family: 'Caveat', 'Nunito', cursive; font-size: 44px; font-weight: 700; opacity: 0; transition: opacity 0.4s ease; z-index: 1; }
+.splash.breathe .splash-text, .splash.full .splash-text, .splash.fade .splash-text { opacity: 1; }
+.splash-bunny { position: absolute; left: 0; right: 0; top: calc(100% + 140px); height: 160%; transition: top 1.6s cubic-bezier(0.4, 0, 0.2, 1); }
+.splash.breathe .splash-bunny { top: 60%; }
+.splash.full .splash-bunny, .splash.fade .splash-bunny { top: -30%; transition-duration: 0.85s; }
+.splash-dome { position: absolute; top: 0; bottom: 0; left: -30%; right: -30%; background: #8fbfe3; border-radius: 50% 50% 0 0 / 170px 170px 0 0; }
+.splash-ears { position: absolute; bottom: calc(100% - 22px); left: 50%; width: 220px; transform: translateX(-50%); }
+.splash-face { position: absolute; top: 52px; left: 50%; width: 200px; transform: translateX(-50%); transition: top 0.85s cubic-bezier(0.4, 0, 0.2, 1); }
+.splash.full .splash-face, .splash.fade .splash-face { top: 43.75%; }
+@media (prefers-reduced-motion: reduce) { .splash-bunny, .splash-face { transition: none; } }
+@media print { .splash { display: none; } }
+/* date section headers (Today, Yesterday, Last month...) - a small pill so they stay readable on every theme and over the bunny picture */
+.date-group-header {
+  grid-column: 1 / -1; justify-self: start;
+  margin: 12px 2px -6px; padding: 4px 13px; border-radius: 999px;
+  font-size: 13px; font-weight: 700; letter-spacing: 0.01em; line-height: 1.4;
+  color: var(--vb-text, var(--text)); background: var(--vb-bg, var(--panel));
+  border: 1px solid var(--vb-border, var(--border));
+  box-shadow: 0 2px 8px -3px rgba(0, 0, 0, 0.35);
+}
+.card-grid > .date-group-header:first-child { margin-top: 2px; }
+.note-card { -webkit-touch-callout: none; -webkit-user-select: none; user-select: none; }
+
+/* ============ RIBBON REDESIGN: fewer tabs, clear groups, readable states ============ */
+/* top bar: where am I, is it saved, quick undo / redo */
+.word-topbar-left { gap: 8px; }
+.qat { display: flex; align-items: center; gap: 2px; }
+.word-topbar-title { display: flex; align-items: center; justify-content: center; gap: 12px; min-width: 0; }
+.word-topbar-name { font-weight: 600; max-width: 36vw; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.word-topbar-status { display: inline-flex; align-items: center; gap: 5px; font-size: 11.5px; color: var(--text-muted); white-space: nowrap; }
+.word-topbar-status.saved svg { color: var(--success, #3f8a5a); }
+.word-share-btn { display: inline-flex; align-items: center; gap: 6px; }
+
+/* tabs */
+.word-ribbon-tab { transition: background-color 0.12s ease, color 0.12s ease; }
+.word-ribbon-tab:focus-visible, .ribbon-btn:focus-visible, .seg-btn:focus-visible, .style-swatch:focus-visible, .ribbon-pop-item:focus-visible, .color-chip:focus-visible {
+  outline: 2px solid var(--accent); outline-offset: 1px;
+}
+
+/* groups wrap onto a second row on narrow windows instead of hiding behind a scroll bar */
+.device.is-desktop .word-ribbon-body { flex-wrap: wrap; row-gap: 8px; overflow-x: visible; min-height: 0; }
+.ribbon-group { padding: 0 14px; }
+.ribbon-group-content { min-height: 58px; }
+.ribbon-group-stacked { justify-content: center; align-items: flex-start; }
+
+/* big labelled buttons for the actions people look for first */
+.ribbon-tile {
+  flex-direction: column; justify-content: center; gap: 5px;
+  height: 58px; min-width: 62px; padding: 6px 10px;
+  font-size: 11.5px; line-height: 1.1; white-space: nowrap; border-radius: 8px;
+}
+.ribbon-tile svg { flex-shrink: 0; }
+.ribbon-tile-glyph { height: 22px; line-height: 22px; font-size: 20px; font-family: 'Times New Roman', serif; }
+.ribbon-tile-number { height: 22px; line-height: 22px; font-size: 16px; font-weight: 600; }
+.ribbon-clipboard .ribbon-tile { height: 100%; min-height: 58px; }
+.ribbon-btn { border-radius: 6px; }
+.ribbon-sep { width: 1px; height: 18px; margin: 0 4px; background: var(--border-strong); flex-shrink: 0; }
+.ribbon-select-font { width: 150px; }
+
+/* a labelled setting inside a group */
+.ribbon-field { display: flex; align-items: center; justify-content: space-between; gap: 12px; width: 100%; font-size: 12px; color: var(--text-muted); }
+.ribbon-field > span:first-child { display: inline-flex; align-items: center; gap: 5px; min-width: 78px; }
+.ribbon-field .ribbon-swatches { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+
+/* segmented choice: one of a few, the chosen one is filled */
+.seg { display: inline-flex; border: 1px solid var(--border-strong); border-radius: 8px; overflow: hidden; }
+.seg-btn {
+  height: 26px; padding: 0 11px; border: none; border-right: 1px solid var(--border);
+  background: transparent; color: var(--text); font-size: 12px; cursor: pointer;
+  display: inline-flex; align-items: center; gap: 5px; transition: background-color 0.12s ease, color 0.12s ease;
+}
+.seg-btn:last-child { border-right: none; }
+.seg-btn:hover { background: var(--hover); }
+.seg-btn.on { background: var(--accent); color: #fff; }
+
+/* colour buttons: click applies the last colour, the arrow picks another */
+.ribbon-split { display: inline-flex; align-items: center; }
+.ribbon-split-main { padding: 0 6px; border-top-right-radius: 0; border-bottom-right-radius: 0; }
+.ribbon-split-caret { min-width: 16px; width: 16px; padding: 0; border-top-left-radius: 0; border-bottom-left-radius: 0; }
+.ribbon-color-icon { display: inline-flex; flex-direction: column; align-items: center; gap: 1px; }
+.ribbon-swatch { display: block; width: 15px; height: 3px; border-radius: 2px; box-shadow: 0 0 0 1px rgba(0, 0, 0, 0.14); }
+.ribbon-btn.open { background: var(--accent-soft-strong); border-color: color-mix(in srgb, var(--accent) 40%, transparent); }
+
+/* pop-up menus */
+.ribbon-pop {
+  position: fixed; z-index: 2000; min-width: 200px; max-width: calc(100vw - 16px);
+  display: flex; flex-direction: column; gap: 2px; padding: 6px;
+  background: var(--menu-bg, var(--panel)); color: var(--text);
+  border: 1px solid var(--border-strong); border-radius: 12px;
+  box-shadow: 0 16px 40px -12px rgba(0, 0, 0, 0.45);
+}
+.ribbon-pop-title { padding: 4px 8px 2px; font-size: 11px; font-weight: 600; letter-spacing: 0.04em; text-transform: uppercase; color: var(--text-muted); }
+.ribbon-pop-item {
+  display: flex; align-items: center; gap: 10px; width: 100%; min-height: 34px; padding: 0 10px;
+  border: none; border-radius: 8px; background: transparent; color: var(--text);
+  font: inherit; font-size: 13px; text-align: left; cursor: pointer;
+}
+.ribbon-pop-item:hover:not(:disabled) { background: var(--hover); }
+.ribbon-pop-item.on { background: var(--accent-soft-strong); color: var(--accent); }
+.ribbon-pop-item:disabled { opacity: 0.4; cursor: default; }
+.ribbon-pop-palette { display: grid; grid-template-columns: repeat(5, 1fr); gap: 8px; padding: 6px 8px 8px; }
+.ribbon-pop-palette.symbols { grid-template-columns: repeat(6, 1fr); gap: 4px; }
+.color-chip { width: 28px; height: 28px; padding: 0; justify-self: center; border: none; border-radius: 50%; box-shadow: 0 0 0 1px rgba(0, 0, 0, 0.18); cursor: pointer; transition: transform 0.1s ease; }
+.color-chip:hover { transform: scale(1.1); }
+.color-chip.on { box-shadow: 0 0 0 2px var(--menu-bg, var(--panel)), 0 0 0 4px var(--accent); }
+.ribbon-pop-custom { position: relative; justify-content: space-between; }
+.ribbon-pop-custom input[type="color"] { width: 32px; height: 24px; padding: 0; border: none; background: none; cursor: pointer; }
+
+/* shown instead of silently dead buttons while an entry is locked or in reading view */
+.ribbon-notice {
+  display: flex; align-items: center; gap: 10px; align-self: center;
+  padding: 8px 12px; border-radius: 10px; font-size: 12.5px;
+  background: var(--danger-soft, rgba(220, 38, 38, 0.1)); color: var(--text);
+}
+.device.is-desktop .ribbon-notice { flex: 1 0 100%; }
+.ribbon-notice svg { color: var(--danger, #dc2626); flex-shrink: 0; }
+.ribbon-notice-btn { height: 28px; margin-left: auto; padding: 0 12px; border: none; border-radius: 8px; background: var(--accent); color: #fff; font-weight: 600; font-size: 12px; cursor: pointer; }
+
+/* the chosen style lights up */
+.style-swatch.on { border-color: var(--accent); background: var(--accent-soft-strong); box-shadow: inset 0 -2px 0 var(--accent); }
+
+/* phone: bigger touch targets */
+.device.is-mobile .ribbon-tile { height: 64px; min-width: 66px; }
+.device.is-mobile .seg-btn { height: 36px; }
+.device.is-mobile .ribbon-pop-item { min-height: 42px; }
+.device.is-mobile .color-chip { width: 34px; height: 34px; }
+
+
+/* ============ PHONE EDITOR: formatting sheet, quieter top bar, sectioned menu ============ */
+.device.is-mobile .m-sheet {
+  order: 4; flex: none; display: flex; flex-direction: column; position: relative; z-index: 20;
+  max-height: min(50dvh, 400px); background: var(--panel); color: var(--text);
+  border-top: 1px solid var(--border-strong); border-radius: 22px 22px 0 0;
+  box-shadow: 0 -14px 32px -14px rgba(0, 0, 0, 0.38);
+  animation: m-sheet-up 0.22s cubic-bezier(0.2, 0, 0, 1);
+}
+@keyframes m-sheet-up { from { transform: translateY(24px); opacity: 0; } to { transform: none; opacity: 1; } }
+@media (prefers-reduced-motion: reduce) { .device.is-mobile .m-sheet { animation: none; } }
+.m-sheet-head { flex: none; display: flex; align-items: center; gap: 6px; padding: 10px 8px 6px 12px; }
+.m-sheet-tabs { flex: 1; min-width: 0; display: grid; grid-template-columns: repeat(4, 1fr); gap: 4px; padding: 4px; background: var(--field); border-radius: 16px; }
+.m-sheet-tabs button {
+  height: 46px; border: none; border-radius: 12px; background: transparent; color: var(--text-muted);
+  display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 2px;
+  font: inherit; font-size: 11.5px; font-weight: 650; cursor: pointer;
+}
+.m-sheet-tabs button.on { background: var(--accent-soft-strong); color: var(--purple-light); }
+.m-sheet-tabs button:active { background: var(--pressed); }
+.m-sheet-close { flex: none; width: 44px; height: 44px; border: none; border-radius: 14px; background: transparent; color: var(--text-muted); display: flex; align-items: center; justify-content: center; cursor: pointer; }
+.m-sheet-close:active { background: var(--pressed); }
+.m-sheet-body { flex: 1; min-height: 0; overflow-y: auto; overscroll-behavior: contain; -webkit-overflow-scrolling: touch; padding: 6px 14px 14px; display: flex; flex-direction: column; gap: 16px; }
+.m-sec { display: flex; flex-direction: column; gap: 8px; }
+.m-label { font-size: 11.5px; font-weight: 700; letter-spacing: 0.06em; text-transform: uppercase; color: var(--text-muted); padding-left: 2px; }
+.m-row { display: flex; gap: 8px; }
+.m-select { height: 48px; border: 1px solid var(--border-strong); border-radius: 14px; background: var(--field); color: var(--text); font: inherit; font-size: 15px; padding: 0 12px; }
+.m-select-font { flex: 1; min-width: 0; }
+.m-select-size { flex: 0 0 96px; }
+.m-toggles { display: grid; grid-template-columns: repeat(4, 1fr); gap: 8px; }
+.m-grid-2 { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
+.m-grid-4 { display: grid; grid-template-columns: repeat(4, 1fr); gap: 8px; }
+.m-tog, .m-btn, .m-tile, .m-style {
+  border: 1px solid var(--border); background: var(--field); color: var(--text); font: inherit; cursor: pointer;
+  border-radius: 14px; display: flex; align-items: center; justify-content: center;
+}
+.m-tog { height: 50px; }
+.m-btn { height: 48px; gap: 8px; font-size: 14px; font-weight: 600; padding: 0 10px; }
+.m-tile { min-height: 68px; flex-direction: column; gap: 5px; font-size: 12px; font-weight: 600; padding: 8px 4px; text-align: center; line-height: 1.15; }
+.m-tile svg, .m-tile-glyph { color: var(--purple-light); }
+.m-tile-glyph { font-size: 20px; line-height: 21px; font-weight: 600; }
+.m-tog:active, .m-btn:active, .m-tile:active, .m-style:active { background: var(--pressed); }
+.m-tog.on, .m-btn.on, .m-tile.on, .m-style.on { background: var(--accent-soft-strong); border-color: color-mix(in srgb, var(--accent) 50%, transparent); color: var(--purple-light); }
+.m-tog:disabled, .m-btn:disabled, .m-tile:disabled { opacity: 0.4; }
+.m-btn.danger { color: var(--danger, #dc2626); }
+.m-style { flex-direction: column; align-items: flex-start; justify-content: center; gap: 2px; min-height: 64px; padding: 8px 14px; }
+.m-style-preview { font-size: 18px; line-height: 1.1; }
+.m-style[data-style="h1"] .m-style-preview { font-size: 24px; font-weight: 800; }
+.m-style[data-style="h2"] .m-style-preview { font-size: 20px; font-weight: 750; }
+.m-style[data-style="h3"] .m-style-preview { font-size: 17px; font-weight: 700; }
+.m-style-label { font-size: 12px; font-weight: 550; color: var(--text-muted); }
+.m-swatches { display: flex; flex-wrap: wrap; gap: 10px; }
+.m-sw {
+  position: relative; width: 38px; height: 38px; border-radius: 50%; border: none; padding: 0; cursor: pointer;
+  box-shadow: 0 0 0 1px var(--border-strong); display: flex; align-items: center; justify-content: center; color: var(--text);
+}
+.m-sw.on { box-shadow: 0 0 0 2px var(--panel), 0 0 0 4px var(--accent); }
+.m-sw-custom { background: conic-gradient(#f43f5e, #f59e0b, #84cc16, #06b6d4, #6366f1, #d946ef, #f43f5e); color: #fff; }
+.m-sw-custom input { position: absolute; inset: 0; width: 100%; height: 100%; opacity: 0; cursor: pointer; }
+.m-sw-none { background: var(--field); }
+.m-seg { display: flex; padding: 3px; background: var(--field); border: 1px solid var(--border); border-radius: 14px; }
+.m-seg button { flex: 1; height: 42px; border: none; border-radius: 11px; background: transparent; color: var(--text); font: inherit; font-size: 14px; font-weight: 600; cursor: pointer; display: flex; align-items: center; justify-content: center; gap: 6px; }
+.m-seg button.on { background: var(--accent-soft-strong); color: var(--purple-light); }
+.m-symbols { padding-top: 4px; }
+.m-symbol { width: 42px; height: 42px; border-radius: 12px; border: 1px solid var(--border); background: var(--field); color: var(--text); font-size: 18px; cursor: pointer; }
+.m-more { border: 1px dashed var(--border-strong); border-radius: 14px; padding: 0 10px 10px; }
+.m-more summary { list-style: none; min-height: 46px; display: flex; align-items: center; font-size: 13.5px; font-weight: 600; color: var(--text-muted); cursor: pointer; }
+.m-more summary::-webkit-details-marker { display: none; }
+.m-more[open] summary { color: var(--text); }
+
+/* top bar: Done | title | Find | More */
+.device.is-mobile .m-word-btn[aria-label="Find in entry"] { color: var(--text); }
+
+/* more menu: sections instead of one long list */
+.m-word-menu .m-menu-sec { padding: 12px 16px 4px; font-size: 11px; font-weight: 700; letter-spacing: 0.08em; text-transform: uppercase; color: var(--text-muted); }
+.m-word-menu .m-menu-sec:first-child { padding-top: 6px; }
+.m-word-menu .m-menu-state { margin-left: auto; font-size: 12.5px; font-weight: 500; color: var(--text-muted); }
+.m-word-menu [aria-checked="true"] .m-menu-state { color: var(--purple-light); font-weight: 700; }
+
+/* bottom bar: a handful of essentials and one obvious way into the rest */
+.device.is-mobile .m-format .m-format-pill {
+  flex: 0 0 auto; height: 42px; margin: 3px 10px 3px 4px; padding: 0 12px 0 14px; flex-direction: row; gap: 4px;
+  border: none; border-left: none; border-radius: 21px; background: var(--accent-soft-strong); color: var(--purple-light);
+}
+.device.is-mobile .m-format .m-format-pill.on { background: var(--accent); color: #fff; }
+.m-format-aa { font-size: 17px; font-weight: 700; letter-spacing: -0.01em; font-family: Georgia, 'Times New Roman', serif; }
+
+.device.is-mobile .m-format-history button { flex: 0 0 42px; width: 42px; }
+.device.is-mobile .m-format-scroll > button, .device.is-mobile .m-format-scroll > .m-format-color { flex: 1 0 40px; min-width: 40px; }
+.device.is-mobile .m-format .m-format-pill { margin: 3px 8px 3px 2px; padding: 0 10px 0 12px; }
+/* phone home: simple header (title + settings), search, one row of chips */
+.m-home-title { flex: 1; min-width: 0; margin: 0; font-size: 28px; font-weight: 800; letter-spacing: -0.03em; line-height: 44px; color: var(--text); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.device.is-mobile .m-home-back { margin-left: -4px; }
+.device.is-mobile .m-home-back + .m-home-title { margin-left: -2px; }
+.m-search input[type="search"]::-webkit-search-cancel-button { -webkit-appearance: none; appearance: none; display: none; }
+.search-clear { display: flex; align-items: center; justify-content: center; flex: none; width: 32px; height: 32px; margin-right: -6px; border: none; border-radius: 50%; background: transparent; color: var(--text-muted); cursor: pointer; }
+.app.diary .search-clear, .app.cloud .search-clear { color: #6b4a42; }
+mark.search-hit { background: rgba(250, 204, 21, 0.55); color: inherit; border-radius: 3px; padding: 0 1px; }
+.m-card-hit { display: none; }
+.device.is-mobile .m-card-hit { display: block; margin-top: 3px; font-size: 13px; line-height: 1.35; color: var(--text-muted); overflow: hidden; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; }
+
+/* phone: find bar = search box on top (full width), options underneath */
+.find-break { display: none; }
+.device.is-mobile .find-panel .find-row:first-child { flex-wrap: wrap; row-gap: 2px; }
+.device.is-mobile .find-row > svg:first-child { order: 0; flex: none; }
+.device.is-mobile .find-row input { order: 1; flex: 1 1 0; min-width: 0; }
+.device.is-mobile .find-close { order: 2; }
+.device.is-mobile .find-break { display: block; order: 3; flex: 0 0 100%; height: 0; }
+.device.is-mobile .find-count { order: 4; margin-right: auto; min-width: 0; padding-left: 4px; text-align: left; }
+.device.is-mobile .find-step, .device.is-mobile .find-toggle { order: 5; }
+
+/* phone: date headers hug their text instead of stretching across the list */
+.device.is-mobile .date-group-header { align-self: flex-start; width: fit-content; max-width: 100%; }
+
+/* phone: selecting entries - compact bar, search and chips tucked away */
+.device.is-mobile .selecting .m-search-row, .device.is-mobile .selecting .m-chips { display: none; }
+.device.is-mobile .selection-topbar { flex-direction: column; align-items: stretch; flex-wrap: nowrap; gap: 2px; padding: 6px 8px 8px; }
+.device.is-mobile .selection-cancel { align-self: flex-start; height: 40px; font-size: 15px; }
+.device.is-mobile .selection-topbar-actions { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 2px; width: 100%; margin: 0; }
+.device.is-mobile .selection-action-wrap { display: block; }
+.device.is-mobile .selection-action-wrap > .selection-action { width: 100%; }
+.device.is-mobile .selection-action { flex-direction: column; justify-content: center; gap: 3px; height: auto; min-height: 58px; padding: 6px 2px; font-size: 12px; line-height: 1.15; text-align: center; white-space: normal; }
+.device.is-mobile .selection-action-icon svg { width: 20px; height: 20px; }
+.device.is-mobile .selection-move-menu { top: calc(100% + 4px); left: 0; }
+
+/* phone header: crisp text - no frosted blur behind the tabs, no glow on the text */
+.device.is-mobile .app.cloud .m-tabs { background: rgba(255, 250, 244, 0.94); -webkit-backdrop-filter: none; backdrop-filter: none; }
+.device.is-mobile .app.cloud .m-tab { color: #3d5878; text-shadow: none; -webkit-font-smoothing: antialiased; }
+.device.is-mobile .app.cloud .m-tab.on { color: var(--accent); }
+.device.is-mobile .app.diary .m-tab { text-shadow: none; }
+.device.is-mobile .m-top, .device.is-mobile .m-tabs, .device.is-mobile .m-tab { filter: none; }
+
+/* find bar: clear, readable search box on every theme */
+.find-panel .find-row input { background: var(--field, #fffaf4); color: var(--text); border: 1px solid var(--border-strong, rgba(0, 0, 0, 0.25)); border-radius: 10px; box-shadow: none; outline: none; -webkit-appearance: none; appearance: none; }
+.find-panel .find-row input::placeholder { color: var(--text-muted); opacity: 1; }
+.find-panel .find-row input:focus { border-color: var(--accent); box-shadow: 0 0 0 3px var(--ring, rgba(90, 130, 190, 0.3)); background: var(--field, #fffaf4); color: var(--text); }
+.app.cloud .find-panel { background: rgba(255, 250, 244, 0.96); -webkit-backdrop-filter: none; backdrop-filter: none; }
+.app.cloud .find-panel .find-row input { background: #fffdf9; color: #27415e; }
+.device.is-mobile .find-panel { gap: 2px; padding: 8px 12px 6px; }
+
+/* ---- selecting entries: a clear bar on top, and folder choices in a sheet instead of a cramped popover ---- */
+.device .app .selection-topbar { position: sticky; top: calc(env(safe-area-inset-top, 0px) + 6px); z-index: 20; flex-direction: column; align-items: stretch; flex-wrap: nowrap; gap: 4px; padding: 8px 10px 10px; border-radius: 20px; box-shadow: var(--shadow-md, 0 8px 24px -12px rgba(15, 23, 42, 0.35)); }
+.device .app .selection-head { display: flex; align-items: center; gap: 6px; min-height: 44px; }
+.device .app .selection-cancel { align-self: auto; display: inline-flex; align-items: center; justify-content: center; width: 40px; min-width: 40px; height: 40px; min-height: 40px; padding: 0; border-radius: 50%; flex: none; }
+.device .app .selection-count { flex: 1; min-width: 0; font-size: 16px; font-weight: 700; letter-spacing: -0.01em; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.device .app .selection-all { display: inline-flex; align-items: center; gap: 6px; flex: none; height: 36px; padding: 0 14px; border: 1px solid var(--border-strong, var(--border)); border-radius: 999px; background: transparent; color: var(--text); font: inherit; font-size: 13px; font-weight: 600; cursor: pointer; }
+.device .app .selection-all:hover:not(:disabled) { background: var(--accent-soft, rgba(99, 102, 241, 0.12)); }
+.device .app .selection-all.on { background: var(--accent-soft, rgba(99, 102, 241, 0.12)); border-color: var(--accent); color: var(--accent); }
+.device .app .selection-all:disabled { opacity: 0.4; cursor: default; }
+.device .app .selection-topbar-actions { display: grid; grid-template-columns: repeat(auto-fit, minmax(62px, 1fr)); gap: 4px; width: 100%; margin: 0; padding-top: 6px; border-top: 1px solid var(--border); }
+.device .app .selection-action { flex-direction: column; justify-content: center; align-items: center; gap: 4px; width: 100%; min-height: 56px; padding: 6px 2px; border-radius: 14px; font-size: 12px; font-weight: 600; line-height: 1.15; text-align: center; white-space: normal; }
+.device .app .selection-action-icon svg { width: 21px; height: 21px; }
+.device .app .selection-action.danger { color: #d64545; }
+.device .app .selection-action.danger:hover:not(:disabled) { background: rgba(239, 68, 68, 0.12); color: #c22; }
+.device .app .selection-action:disabled { opacity: 0.4; }
+
+.sheet-scrim { position: fixed; inset: 0; z-index: 900; display: flex; align-items: flex-end; justify-content: center; background: rgba(10, 14, 28, 0.42); animation: sheet-fade 0.16s ease-out; }
+.sheet { display: flex; flex-direction: column; width: 100%; max-width: 520px; max-height: min(72vh, 560px); padding: 8px 12px calc(14px + env(safe-area-inset-bottom, 0px)); border-radius: 24px 24px 0 0; background: var(--menu-bg, var(--panel)); color: var(--text); box-shadow: 0 -12px 40px -16px rgba(10, 14, 28, 0.5); animation: sheet-up 0.22s cubic-bezier(0.2, 0.9, 0.3, 1); }
+.sheet-grab { flex: none; width: 40px; height: 4px; margin: 2px auto 10px; border-radius: 2px; background: var(--border-strong, var(--border)); }
+.sheet-title { flex: none; margin: 0 6px 8px; font-size: 16px; font-weight: 700; letter-spacing: -0.01em; }
+.sheet-list { display: flex; flex-direction: column; gap: 2px; overflow-y: auto; overscroll-behavior: contain; -webkit-overflow-scrolling: touch; }
+.sheet-row { display: flex; align-items: center; gap: 12px; width: 100%; min-height: 52px; padding: 6px 10px; border: 0; border-radius: 14px; background: transparent; color: var(--text); font: inherit; font-size: 15px; font-weight: 550; text-align: left; cursor: pointer; }
+.sheet-row:hover:not(:disabled), .sheet-row:active:not(:disabled) { background: var(--hover, rgba(127, 127, 127, 0.12)); }
+.sheet-row:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+.sheet-row-icon { display: inline-flex; align-items: center; justify-content: center; flex: none; width: 36px; height: 36px; border-radius: 50%; background: color-mix(in srgb, var(--pill, var(--accent)) 18%, transparent); color: color-mix(in srgb, var(--pill, var(--accent)) 60%, var(--text)); }
+.sheet-row-name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.sheet-row-count { flex: none; min-width: 24px; padding: 2px 8px; border-radius: 999px; background: var(--hover, rgba(127, 127, 127, 0.12)); font-size: 12px; font-weight: 600; color: var(--text-muted); text-align: center; }
+.sheet-row-tag { display: inline-flex; align-items: center; gap: 4px; flex: none; font-size: 12px; font-weight: 600; color: var(--text-muted); }
+.sheet-row.here { opacity: 0.7; cursor: default; }
+.sheet-row.new { margin-top: 4px; border: 1px dashed var(--border-strong, var(--border)); }
+.sheet-row.new .sheet-row-icon, .sheet-row.plain .sheet-row-icon { background: var(--hover, rgba(127, 127, 127, 0.12)); color: var(--text); }
+@keyframes sheet-up { from { transform: translateY(24px); opacity: 0; } to { transform: none; opacity: 1; } }
+@keyframes sheet-fade { from { opacity: 0; } to { opacity: 1; } }
+@media (min-width: 700px) { .sheet-scrim { align-items: center; } .sheet { border-radius: 22px; max-width: 400px; padding-bottom: 14px; } }
+@media (prefers-reduced-motion: reduce) { .sheet, .sheet-scrim { animation: none; } }
+/* ============ AUTO-PAGINATION: pages are fixed Letter-sized sheets ============ */
+/* block, not flex: a flex item with an aspect-ratio can't grow past its ratio, and we need to see the overflow */
+.canvas.paginated .canvas-page-wrap { display: block; }
+.canvas.paginated .canvas-page-wrap .page-meta { margin-bottom: 6px; }
+.canvas.paginated .canvas-page { aspect-ratio: 8.5 / 11; }
+.canvas.paginated .canvas-page-wrap.orientation-landscape .canvas-page { aspect-ratio: 11 / 8.5; }
+.canvas.paginated .canvas-input { min-height: 1.8em; }
+.canvas.paginated .canvas-input > :last-child { margin-bottom: 0; } /* so a full page isn't pushed taller by the last paragraph's gap */
+/* ============ PHONE: separate pages, like Samsung Notes ============ */
+.device.is-mobile .app.app:not(.pages-view):not(.word-layout) .canvas { padding: 10px 10px 24px; }
+.device.is-mobile .app.app:not(.pages-view):not(.word-layout) .canvas-stack { gap: 14px; }
+.device.is-mobile .app.app:not(.pages-view):not(.word-layout) .canvas-page-wrap { flex: none; width: 100%; }
+.device.is-mobile .app.app:not(.pages-view):not(.word-layout) .canvas-stack .canvas-page-wrap .canvas-page {
+  display: block; flex: none; position: relative; border-radius: 14px;
+  padding: 16px 16px 30px; box-shadow: 0 2px 12px rgba(0, 0, 0, 0.3); border: 1px solid var(--border-strong, rgba(255, 255, 255, 0.14));
+}
+.device.is-mobile .app.dark:not(.pages-view):not(.word-layout) .canvas { background: #070b16; }
+.device.is-mobile .app.dark:not(.pages-view):not(.word-layout) .canvas-stack .canvas-page-wrap .canvas-page { background: #131a2e; }
+.device.is-mobile .app.app:not(.pages-view):not(.word-layout) .canvas-stack .canvas-page-wrap .canvas-page .canvas-input { flex: none; min-height: 1.8em; }
+.device.is-mobile .app.app:not(.pages-view):not(.word-layout) .canvas-page::after {
+  content: attr(data-page); display: block; position: absolute; right: 14px; bottom: 8px;
+  font-size: 11px; font-weight: 600; letter-spacing: 0.03em; color: var(--text-muted); opacity: 0.8; pointer-events: none;
+}
+/* ============ PHONE: Page layout, like Word's Print Layout ============
+   Real A4 sheets (794 x 1123 px, Word's 1-inch margins) on a grey desk, shrunk to fit the
+   screen width with a thin shadow; pinch or the Zoom buttons enlarge them, and the page then scrolls sideways. */
+.device.is-mobile .app.app.word-layout .canvas.word-layout {
+  --wl-desk: #e3e3e3;
+  --wl-desk: color-mix(in srgb, var(--paper) 88%, #000); /* a shade darker than the page, like Word's grey desk */
+  display: block; padding: 8px 0 28px; background: var(--wl-desk); overflow: auto; touch-action: pan-x pan-y;
+}
+.device.is-mobile .app.app.word-layout .canvas.word-layout .canvas-stack {
+  width: max-content; margin: 0 auto; padding: 0 8px; gap: 16px; align-items: center; transform: none;
+}
+.device.is-mobile .app.app.word-layout .canvas.word-layout .canvas-stack .canvas-page-wrap {
+  width: 794px; max-width: none; flex: none; gap: 0;
+}
+.device.is-mobile .app.app.word-layout .canvas.word-layout .canvas-stack .canvas-page-wrap.orientation-landscape { width: 1123px; }
+.device.is-mobile .app.app.word-layout .canvas.word-layout .page-meta { display: none; }
+.device.is-mobile .app.app.word-layout .canvas.word-layout .canvas-stack .canvas-page-wrap .canvas-page {
+  display: block; flex: none; width: 794px; max-width: none; min-height: 0; aspect-ratio: 210 / 297; box-sizing: border-box;
+  padding: 96px; border: none; border-radius: 0; background: var(--paper); color: var(--paper-text);
+  box-shadow: 0 0 0 1px rgba(0, 0, 0, 0.06), 0 1px 4px rgba(0, 0, 0, 0.22);
+}
+.device.is-mobile .app.app.word-layout .canvas.word-layout .canvas-stack .canvas-page-wrap.orientation-landscape .canvas-page { width: 1123px; aspect-ratio: 297 / 210; }
+.device.is-mobile .app.app.word-layout .canvas.word-layout .canvas-stack .canvas-page-wrap .canvas-page.margins-narrow { padding: 48px; }
+.device.is-mobile .app.app.word-layout .canvas.word-layout .canvas-stack .canvas-page-wrap .canvas-page.margins-wide { padding: 96px 192px; }
+.device.is-mobile .app.app.word-layout .canvas.word-layout .canvas-page::after { content: none; }
+.device.is-mobile .app.app.word-layout .canvas.word-layout .canvas-rule { display: none; }
+.device.is-mobile .app.app.word-layout .canvas.word-layout .canvas-title { font-size: 32px; line-height: 1.25; margin-bottom: 26px; }
+.device.is-mobile .app.app.word-layout .canvas.word-layout .canvas-input { font-size: 19px; min-height: 0; flex: none; }
+.device.is-mobile .app.app.word-layout .canvas.word-layout .new-page-row { display: flex; justify-content: center; max-width: none; margin: 8px 0 0; }
+.device.is-mobile .app.app.word-layout .canvas.word-layout .new-page-btn {
+  width: 44px; height: 44px; padding: 0; justify-content: center; border-radius: 50%; font-size: 0; gap: 0;
+  border: none; background: var(--paper); color: var(--paper-text); box-shadow: 0 1px 4px rgba(0, 0, 0, 0.22);
+}
+.device.is-mobile .app.app.word-layout .canvas.word-layout .new-page-btn svg { width: 22px; height: 22px; }
+.app.cloud .canvas.word-layout { background: transparent; }
+`
+
+export default App
+

@@ -1,0 +1,63 @@
+{
+  "name": "word-space",
+  "main": "electron.js",
+  "homepage": "./",
+  "private": true,
+  "version": "0.0.0",
+  "type": "commonjs",
+  "scripts": {
+    "dev": "vite",
+    "build": "vite build",
+    "lint": "eslint .",
+    "preview": "vite preview",
+    "electron-dev": "concurrently \"npm run dev\" \"wait-on http://localhost:5173 && cross-env NODE_ENV=development electron .\"",
+    "build-react": "npm run build",
+    "build-electron": "electron-builder",
+    "android": "vite build && npx cap sync android && npx cap open android",
+    "ios": "vite build && npx cap sync ios && npx cap open ios"
+  },
+  "dependencies": {
+    "@capacitor/android": "^8.7.2",
+    "@capacitor/app": "^8.0.0",
+    "@capacitor/cli": "^8.7.2",
+    "@capacitor/core": "^8.7.2",
+    "@capacitor/filesystem": "8.1.6",
+    "@capacitor/ios": "^8.7.2",
+    "@capacitor/preferences": "^8.0.1",
+    "@capacitor/share": "8.0.3",
+    "@capgo/capacitor-printer": "8.1.11",
+    "docx": "9.16.2",
+    "lucide-react": "^1.39.0",
+    "mammoth": "^1.12.2",
+    "pdf-lib": "^1.17.1",
+    "react": "^19.2.8",
+    "react-dom": "^19.2.8"
+  },
+  "devDependencies": {
+    "@eslint/js": "^10.0.1",
+    "@types/react": "^19.2.17",
+    "@types/react-dom": "^19.2.3",
+    "@vitejs/plugin-react": "^6.0.4",
+    "concurrently": "^9.2.4",
+    "cross-env": "^10.1.0",
+    "electron": "^43.3.0",
+    "electron-builder": "^26.15.3",
+    "eslint": "^10.8.0",
+    "eslint-plugin-react-hooks": "^7.1.1",
+    "eslint-plugin-react-refresh": "^0.5.3",
+    "globals": "^17.7.0",
+    "vite": "^8.2.0",
+    "wait-on": "^8.0.5"
+  },
+  "build": {
+    "appId": "com.wordspace.app",
+    "files": [
+      "dist/**/*",
+      "electron.js",
+      "preload.js"
+    ],
+    "directories": {
+      "output": "release"
+    }
+  }
+}
