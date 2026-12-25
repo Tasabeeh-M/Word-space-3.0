@@ -728,12 +728,12 @@ function WritingBuddy({ onHide, size = BUDDY_SIZES.medium, reactToTyping = true 
 
 /* ---- home cat: a little cat that strolls along the bottom of the home screen ---- */
 const CAT_SPRITE = 'data:image/webp;base64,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'
-const CAT_SIZES = { small: 48, medium: 64, large: 84 } // cat height in px
+const CAT_SIZES = { small: 64, medium: 88, large: 116 } // cat height in px
 const CAT_SIZE_NAMES = { small: 'Small', medium: 'Medium', large: 'Large' }
 const catWidth = (h) => Math.round(h * 138 / 144)
 const CAT_MOVES = {
-  roam: { name: 'Explores', sub: 'Strolls around and stops for naps', speed: 32, sitChance: 0.4, sitMin: 2000, sitRand: 3500, walkMin: 3000, walkRand: 4000 },
-  lazy: { name: 'Lazy', sub: 'Mostly naps, with a slow stretch now and then', speed: 16, sitChance: 0.8, sitMin: 6000, sitRand: 8000, walkMin: 1500, walkRand: 2000 },
+  roam: { name: 'Explores', sub: 'Strolls around, hops up onto your entry cards and stops for naps', jump: 0.45, speed: 38, sitChance: 0.4, sitMin: 2000, sitRand: 3500, walkMin: 3000, walkRand: 4000 },
+  lazy: { name: 'Lazy', sub: 'Mostly naps, with a slow stretch or a hop now and then', jump: 0.12, speed: 18, sitChance: 0.8, sitMin: 6000, sitRand: 8000, walkMin: 1500, walkRand: 2000 },
   still: { name: 'Stays put', sub: 'Sits in one spot until you move it', speed: 0 },
 }
 const CAT_PLACES = { all: 'Anywhere', left: 'Left', middle: 'Middle', right: 'Right' }
@@ -745,6 +745,26 @@ function readCatPrefs() {
 function writeCatPrefs(patch) {
   try { localStorage.setItem(CAT_KEY, JSON.stringify({ ...readCatPrefs(), ...patch })) } catch { /* private mode: keep going */ }
 }
+// How much of each screen edge the phone keeps for itself: the home indicator or gesture bar,
+// the three-button nav bar, notches and rounded corners. env() covers iOS and newer Android
+// WebViews; Capacitor's edge-to-edge mode also hands older Android WebViews --safe-area-inset-* values.
+let catInsetProbe = null
+function readSafeInsets() {
+  if (typeof document === 'undefined' || !document.body) return { top: 0, right: 0, bottom: 0, left: 0 }
+  if (!catInsetProbe || !catInsetProbe.isConnected) {
+    catInsetProbe = document.createElement('div')
+    catInsetProbe.setAttribute('aria-hidden', 'true')
+    catInsetProbe.style.cssText = 'position:fixed;left:0;top:0;width:0;height:0;visibility:hidden;pointer-events:none;' +
+      'padding:env(safe-area-inset-top,0px) env(safe-area-inset-right,0px) env(safe-area-inset-bottom,0px) env(safe-area-inset-left,0px)'
+    document.body.appendChild(catInsetProbe)
+  }
+  const cs = getComputedStyle(catInsetProbe)
+  const root = getComputedStyle(document.documentElement)
+  const side = (name, pad) => Math.max(parseFloat(pad) || 0, parseFloat(root.getPropertyValue('--safe-area-inset-' + name)) || 0)
+  return { top: side('top', cs.paddingTop), right: side('right', cs.paddingRight), bottom: side('bottom', cs.paddingBottom), left: side('left', cs.paddingLeft) }
+}
+const CAT_EDGE_GAP = 16 // the same gap the New entry button keeps above the bottom edge
+
 function HomeCat({ onHide, size = CAT_SIZES.medium, movement = 'roam', place = 'all' }) {
   const CAT_H = size
   const CAT_W = catWidth(size)
@@ -757,7 +777,8 @@ function HomeCat({ onHide, size = CAT_SIZES.medium, movement = 'roam', place = '
   const [hop, setHop] = useState(0)
   const [held, setHeld] = useState(false)
   const [fx, setFx] = useState([]) // floating hearts and the purr bubble
-  const st = useRef({ x: null, y: null, dir: -1, mode: 'walk', until: 0, frame: 0, acc: 0, last: 0, vy: 0, drag: null, g: null, taps: [] })
+  const insets = useRef({ top: 0, right: 0, bottom: 0, left: 0 })
+  const st = useRef({ x: null, y: null, surf: null, jump: null, ignore: null, dir: -1, mode: 'walk', until: 0, frame: 0, acc: 0, last: 0, vy: 0, drag: null, g: null, taps: [] })
   const reduced = typeof window !== 'undefined' && window.matchMedia?.('(prefers-reduced-motion: reduce)').matches
 
   const dismissHint = () => { if (hintRef.current) { hintRef.current = false; setHint(false); writeCatPrefs({ seenHint: true }) } }
@@ -765,70 +786,180 @@ function HomeCat({ onHide, size = CAT_SIZES.medium, movement = 'roam', place = '
   useEffect(() => {
     const s = st.current
     let raf = 0
+    const measure = () => { insets.current = readSafeInsets() }
+    measure()
+    // rotating the phone or switching between gesture and button navigation changes the insets
+    const remeasure = () => { measure(); setTimeout(measure, 300) }
+    window.addEventListener('resize', remeasure)
+    window.addEventListener('orientationchange', remeasure)
+
+    // ---- the floor: the bottom of the screen, above the home indicator and clear of New entry ----
     const bounds = () => {
       const vv = window.visualViewport
       const w = vv ? vv.width : window.innerWidth, h = vv ? vv.height : window.innerHeight
       const { w: CAT_W, h: CAT_H, place } = opts.current
-      let right = w - CAT_W - 8, floor = h - CAT_H - 14
+      const ins = insets.current
+      const minX = 8 + ins.left
+      const maxX = Math.max(minX, w - CAT_W - 8 - ins.right)
+      // keep clear of the home indicator / gesture bar / nav buttons, the same way the New entry button does
+      let right = maxX
+      const floor = Math.max(ins.top, h - CAT_H - CAT_EDGE_GAP - ins.bottom)
       const fab = document.querySelector('.fab-new-note')
       if (fab) {
         const r = fab.getBoundingClientRect()
-        if (r.width) { right = r.left - CAT_W - 10; floor = Math.min(floor, r.bottom - CAT_H) }
+        // only step aside when the button actually sits on the cat's strip of floor
+        if (r.width && r.bottom > floor && r.top < floor + CAT_H) right = Math.min(right, r.left - CAT_W - 10)
       }
-      right = Math.max(8, right)
+      right = Math.max(minX, right)
       // the stretch of floor the cat keeps to, from the Placement setting
-      let zl = 8, zr = right
+      let zl = minX, zr = right
       if (place !== 'all') {
-        const span = right - 8, zone = Math.min(span, Math.max(CAT_W * 1.5, span * 0.36))
-        const c = 8 + span * (place === 'left' ? 0 : place === 'right' ? 1 : 0.5)
-        zl = Math.min(right - zone, Math.max(8, c - zone / 2)); zr = zl + zone
+        const span = right - minX, zone = Math.min(span, Math.max(CAT_W * 1.5, span * 0.36))
+        const c = minX + span * (place === 'left' ? 0 : place === 'right' ? 1 : 0.5)
+        zl = Math.min(right - zone, Math.max(minX, c - zone / 2)); zr = zl + zone
       }
       if (opts.current.move === 'still') {
         // "Any spot": it stays wherever you last dropped it
-        const spot = place === 'all' ? (s.x == null ? 8 + (right - 8) * 0.25 : Math.min(right, Math.max(8, s.x))) : place === 'left' ? zl : place === 'right' ? zr : (zl + zr) / 2
+        const spot = place === 'all' ? (s.x == null ? minX + (right - minX) * 0.25 : Math.min(right, Math.max(minX, s.x))) : place === 'left' ? zl : place === 'right' ? zr : (zl + zr) / 2
         zl = zr = spot
       }
-      return { left: zl, right: zr, floor, w, h, cw: CAT_W, keyboard: h < window.innerHeight * 0.72 }
+      return { left: zl, right: zr, floorLeft: minX, floorRight: right, minX, maxX, floor, w, h, cw: CAT_W, ch: CAT_H, top: ins.top + 4, keyboard: h < window.innerHeight * 0.72 }
     }
+
+    // ---- ledges: the top edge of each entry card the cat can stand on ----
+    const ledgeCache = { at: -1e9, els: [], scroller: null }
+    const findScroller = (el) => {
+      for (let n = el?.parentElement; n && n !== document.body; n = n.parentElement) {
+        const oy = getComputedStyle(n).overflowY
+        if ((oy === 'auto' || oy === 'scroll') && n.scrollHeight > n.clientHeight + 1) return n
+      }
+      return null
+    }
+    const ledgeEls = (t) => {
+      if (t - ledgeCache.at > 400) {
+        ledgeCache.at = t
+        ledgeCache.els = Array.from(document.querySelectorAll('.note-card')).filter(el => el.offsetParent)
+        ledgeCache.scroller = findScroller(ledgeCache.els[0])
+      }
+      return ledgeCache.els
+    }
+    // where the cat would stand on this card, or null when it can't (scrolled away, gone, under the floor)
+    const ledge = (el, b) => {
+      if (!el || !el.isConnected || !el.offsetParent) return null
+      const r = el.getBoundingClientRect()
+      if (!r.width) return null
+      const clip = ledgeCache.scroller?.isConnected ? ledgeCache.scroller.getBoundingClientRect() : null
+      if (clip && (r.top < clip.top - 1 || r.top > clip.bottom)) return null
+      const y = r.top - b.ch + 2 // paws just on the card's top edge
+      if (y < b.top || y > b.floor - 12) return null
+      const lo = Math.max(b.minX, r.left + 6), hi = Math.min(b.maxX, r.right - b.cw - 6)
+      if (hi < lo) return null
+      return { el, y, lo, hi }
+    }
+    const allLedges = (t, b) => ledgeEls(t).map(el => ledge(el, b)).filter(Boolean)
+
+    const startFall = (ignore) => { s.mode = 'fall'; s.vy = 0; s.surf = null; s.ignore = ignore || null; s.jump = null }
+    const land = (el, t, mv) => {
+      s.surf = el || null; s.vy = 0; s.ignore = null; s.jump = null
+      s.mode = 'sit'; s.frame = 0; s.until = t + (mv.speed ? 900 + Math.random() * 900 : 0)
+    }
+    // a hop from where the cat is to a card ledge (el) or to the floor (el = null)
+    const jumpTo = (el, x1, t, b) => {
+      const y1 = el ? ledge(el, b)?.y : b.floor
+      if (y1 == null) return false
+      const dist = Math.hypot(x1 - s.x, y1 - s.y)
+      const rise = Math.max(0, s.y - y1)
+      s.jump = { el, x0: s.x, y0: s.y, x1, t0: t, dur: 420 + Math.min(500, dist * 0.9), arc: rise * 0.35 + 36 }
+      s.mode = 'jump'; s.dir = x1 >= s.x ? 1 : -1; s.frame = 1
+      return true
+    }
+    // pick somewhere nearby to hop to: a card a row or two up or down, or the floor
+    const maybeJump = (t, b, mv) => {
+      if (!mv.jump || Math.random() > mv.jump) return false
+      const options = allLedges(t, b).filter(L => L.el !== s.surf && s.y - L.y < b.ch * 2.6 + 60 && L.y - s.y < 420)
+      if (s.surf) options.push(null) // or back down to the floor
+      if (!options.length) return false
+      const pick = options[Math.floor(Math.random() * options.length)]
+      if (pick) return jumpTo(pick.el, Math.min(pick.hi, Math.max(pick.lo, s.x + (Math.random() - 0.5) * 120)), t, b)
+      return jumpTo(null, Math.min(b.right, Math.max(b.left, s.x + s.dir * b.cw * 0.6)), t, b)
+    }
+
     const tick = (t) => {
       const dt = s.last ? Math.min(0.05, (t - s.last) / 1000) : 0
       s.last = t
       const b = bounds()
       const mv = CAT_MOVES[opts.current.move]
-      if (s.x == null) { s.x = b.left + (b.right - b.left) * 0.25; s.y = b.floor; s.until = t + 4000 }
+      if (s.x == null) { s.x = b.left + (b.right - b.left) * 0.25; s.y = b.floor; s.until = t + 4000; s.surf = null; s.mode = 'walk' }
       if (!s.drag) {
-        if (s.y < b.floor - 0.5) { // dropped: fall back down to the floor
+        if (s.mode === 'jump' && s.jump) {
+          const j = s.jump
+          const target = j.el ? ledge(j.el, b) : { y: b.floor }
+          const p = reduced ? 1 : Math.min(1, (t - j.t0) / j.dur)
+          if (!target) startFall()
+          else if (p >= 1) { s.x = j.x1; s.y = target.y; land(j.el, t, mv) }
+          else {
+            s.x = j.x0 + (j.x1 - j.x0) * p
+            s.y = j.y0 + (target.y - j.y0) * p - j.arc * 4 * p * (1 - p)
+          }
+        } else if (s.mode === 'fall' || (!s.surf && s.y < b.floor - 0.5)) {
+          // dropped or stepped off: fall until a card's top edge or the floor catches it
+          s.mode = 'fall'
           s.vy += 2200 * dt
-          s.y = Math.min(b.floor, s.y + s.vy * dt)
+          const ny = reduced ? b.floor : s.y + s.vy * dt
+          let best = null
+          for (const L of allLedges(t, b)) {
+            if (L.el === s.ignore) continue
+            if (s.x + b.cw * 0.5 < L.lo - 4 || s.x > L.hi + b.cw * 0.5 + 4) continue
+            if (L.y >= s.y - 0.5 && L.y <= ny && (!best || L.y < best.y)) best = L
+          }
           s.frame = 1
-          if (s.y >= b.floor) { s.vy = 0; s.mode = 'sit'; s.until = t + (mv.speed ? 1200 : 0) }
+          if (best) { s.y = best.y; s.x = Math.min(best.hi, Math.max(best.lo, s.x)); land(best.el, t, mv) }
+          else if (ny >= b.floor) { s.y = b.floor; land(null, t, mv) }
+          else s.y = ny
         } else {
-          s.y = b.floor
-          const outside = s.x > b.right + 0.5 || s.x < b.left - 0.5 // e.g. dropped somewhere else, or the Placement changed
-          if (outside && !reduced) { s.mode = 'walk'; s.dir = s.x > b.right ? -1 : 1; s.until = Math.max(s.until, t + 1500); s.home = true }
-          const canRoam = mv.speed > 0 && b.right - b.left > 1
+          // standing on a card or on the floor
+          let lo = b.left, hi = b.right, onCard = false
+          if (s.surf) {
+            const L = ledge(s.surf, b)
+            if (!L) { startFall(s.surf); raf = requestAnimationFrame(tick); return } // the card scrolled away under its paws
+            s.y = L.y; lo = L.lo; hi = L.hi; onCard = true
+          } else s.y = b.floor
+          // on the floor it keeps to its Placement stretch; on a card it can use the whole card
+          const outside = !onCard && (s.x > hi + 0.5 || s.x < lo - 0.5)
+          if (onCard) s.x = Math.min(hi, Math.max(lo, s.x))
+          if (outside && !reduced) { s.mode = 'walk'; s.dir = s.x > hi ? -1 : 1; s.until = Math.max(s.until, t + 1500); s.home = true }
+          const canRoam = mv.speed > 0 && hi - lo > 1
           if (s.mode === 'walk' && !reduced && (outside || canRoam)) {
             s.x += s.dir * (outside ? 70 : mv.speed) * dt
             if (outside) {
               // walking back to its spot: stop right at the edge instead of overshooting
-              if (s.dir < 0 && s.x <= b.right) s.x = b.right
-              if (s.dir > 0 && s.x >= b.left) s.x = b.left
-            } else {
-              if (s.x <= b.left) { s.x = b.left; s.dir = 1 }
-              if (s.x >= b.right) { s.x = b.right; s.dir = -1 }
+              if (s.dir < 0 && s.x <= hi) s.x = hi
+              if (s.dir > 0 && s.x >= lo) s.x = lo
+            } else if (s.x <= lo || s.x >= hi) {
+              s.x = s.x <= lo ? lo : hi
+              // at the end of a card it sometimes hops down instead of turning round
+              if (onCard && Math.random() < 0.35) {
+                const fx = Math.min(b.maxX, Math.max(b.minX, s.x + s.dir * b.cw * 0.7))
+                if (!jumpTo(null, Math.min(b.floorRight, Math.max(b.floorLeft, fx)), t, b)) startFall(s.surf)
+              } else s.dir = s.x <= lo ? 1 : -1
             }
             s.acc += dt
             if (s.acc >= CAT_STEP_S) { s.acc = 0; s.frame ^= 1 }
             if (!outside && s.home) { s.home = false; if (!canRoam) { s.mode = 'sit'; s.until = Infinity } }
-            if (canRoam && t > s.until) {
-              if (Math.random() < mv.sitChance) { s.mode = 'sit'; s.until = t + mv.sitMin + Math.random() * mv.sitRand } else s.until = t + mv.walkMin + Math.random() * mv.walkRand
+            if (s.mode === 'walk' && canRoam && t > s.until) {
+              if (maybeJump(t, b, mv)) { /* off it goes */ }
+              else if (Math.random() < mv.sitChance) { s.mode = 'sit'; s.until = t + mv.sitMin + Math.random() * mv.sitRand }
+              else s.until = t + mv.walkMin + Math.random() * mv.walkRand
             }
           } else {
             s.frame = 0
             if (s.mode === 'walk') s.mode = 'sit'
-            if (!reduced && canRoam && t > s.until) { s.mode = 'walk'; if (Math.random() < 0.4) s.dir *= -1; s.until = t + mv.walkMin + Math.random() * (mv.walkRand + 1000) }
+            if (!reduced && mv.speed > 0 && t > s.until) {
+              if (!maybeJump(t, b, mv) && canRoam) { s.mode = 'walk'; if (Math.random() < 0.4) s.dir *= -1; s.until = t + mv.walkMin + Math.random() * (mv.walkRand + 1000) }
+              else if (s.mode === 'sit') s.until = t + 1500
+            }
           }
-          if (reduced || s.x < 0 || s.x > b.w - b.cw) s.x = Math.min(b.right, Math.max(b.left, s.x))
+          if (s.mode !== 'jump' && s.mode !== 'fall' && (reduced || s.x < 0 || s.x > b.w - b.cw)) s.x = Math.min(hi, Math.max(lo, s.x))
         }
       }
       const wrap = wrapRef.current, body = bodyRef.current
@@ -836,6 +967,7 @@ function HomeCat({ onHide, size = CAT_SIZES.medium, movement = 'roam', place = '
         wrap.style.transform = `translate3d(${Math.round(s.x)}px, ${Math.round(s.y)}px, 0)`
         wrap.style.visibility = b.keyboard ? 'hidden' : ''
         wrap.classList.toggle('hc-right', s.x > b.w / 2)
+        wrap.classList.toggle('hc-low', s.y < b.ch + 60) // near the top: show bubbles below it instead
         body.style.backgroundPosition = `${-s.frame * b.cw}px 0`
         body.style.transform = s.dir > 0 ? 'scaleX(-1)' : ''
       }
@@ -846,7 +978,7 @@ function HomeCat({ onHide, size = CAT_SIZES.medium, movement = 'roam', place = '
     start()
     document.addEventListener('visibilitychange', onVis)
     const h = hintRef.current ? setTimeout(dismissHint, 5000) : 0
-    return () => { cancelAnimationFrame(raf); document.removeEventListener('visibilitychange', onVis); clearTimeout(h); clearTimeout(s.g?.press) }
+    return () => { cancelAnimationFrame(raf); document.removeEventListener('visibilitychange', onVis); window.removeEventListener('resize', remeasure); window.removeEventListener('orientationchange', remeasure); clearTimeout(h); clearTimeout(s.g?.press) }
   }, []) // eslint-disable-line react-hooks/exhaustive-deps
 
   const addFx = (items) => {
@@ -857,6 +989,7 @@ function HomeCat({ onHide, size = CAT_SIZES.medium, movement = 'roam', place = '
   }
   const pet = () => {
     const s = st.current
+    if (s.mode === 'jump' || s.mode === 'fall') return // mid-air: no petting
     s.mode = 'sit'; s.until = performance.now() + (CAT_MOVES[opts.current.move].speed ? 2200 : 0); s.frame = 0
     setHop(h => h + 1)
     try { navigator.vibrate?.(8) } catch { /* not supported */ }
@@ -884,13 +1017,16 @@ function HomeCat({ onHide, size = CAT_SIZES.medium, movement = 'roam', place = '
     if (!g.moved) { g.moved = true; clearTimeout(g.press); s.drag = true; setHeld(true); dismissHint() }
     const vv = window.visualViewport
     const w = vv ? vv.width : window.innerWidth, h = vv ? vv.height : window.innerHeight
-    s.x = Math.min(w - CAT_W - 4, Math.max(4, g.ox + dx))
-    s.y = Math.min(h - CAT_H - 4, Math.max(4, g.oy + dy))
+    const ins = insets.current
+    s.x = Math.min(w - CAT_W - 4 - ins.right, Math.max(4 + ins.left, g.ox + dx))
+    s.y = Math.min(h - CAT_H - CAT_EDGE_GAP - ins.bottom, Math.max(4 + ins.top, g.oy + dy))
+    s.surf = null; s.jump = null; s.mode = 'fall' // picked up: when you let go it drops onto whatever is below
     s.frame = 1
   }
   const endGesture = () => {
     const s = st.current
     if (s.g) clearTimeout(s.g.press)
+    if (s.drag) { s.mode = 'fall'; s.surf = null; s.ignore = null; s.jump = null }
     s.g = null; s.drag = null; s.vy = 0
     setHeld(false)
   }
@@ -4157,7 +4293,7 @@ function App() {
                         <div className="bs-label" id="cs-size-label">Size</div>
                         <div className="bs-size" role="radiogroup" aria-labelledby="cs-size-label">
                           {Object.keys(CAT_SIZES).map(k => {
-                            const ph = Math.round(CAT_SIZES[k] * 0.6), pw = catWidth(ph)
+                            const ph = Math.round(CAT_SIZES[k] * 0.5), pw = catWidth(ph)
                             return (
                               <button key={k} type="button" role="radio" aria-checked={catSize === k} disabled={!catOn} className={catSize === k ? 'bs-size-opt on' : 'bs-size-opt'} onClick={() => setCatSize(k)}>
                                 <span className="bs-size-pic" aria-hidden="true" style={{ width: pw, height: ph, backgroundImage: `url(${CAT_SPRITE})`, backgroundSize: `${pw * 2}px ${ph}px` }} />
@@ -4185,7 +4321,7 @@ function App() {
                             </button>
                           ))}
                         </div>
-                        <div className="cs-note">{catMove === 'still' && catPlace === 'all' ? 'Drag the cat along the bottom to choose its spot.' : 'Along the bottom of the screen.'} It always stays clear of the New entry button.</div>
+                        <div className="cs-note">{catMove === 'still' ? 'Drag the cat anywhere and let go: it lands on an entry card or the floor and stays there.' : 'This sets its spot on the floor. It also climbs onto your entry cards, and you can drop it anywhere.'} It always stays clear of the New entry button.</div>
                       </div>
                     </div>
                   </div>
@@ -8571,6 +8707,8 @@ mark.search-hit { background: rgba(250, 204, 21, 0.55); color: inherit; border-r
   box-shadow: 0 6px 18px rgba(0, 0, 0, 0.22); pointer-events: none; animation: sheet-fade 0.2s ease-out;
 }
 .hc.hc-right .hc-hint, .hc.hc-right .hc-purr { left: auto; right: 0; }
+.hc.hc-low .hc-hint { bottom: auto; top: calc(100% + 6px); }
+.hc.hc-low .hc-purr { bottom: auto; top: calc(100% + 10px); }
 .hc-purr { bottom: calc(100% + 26px); animation: hc-purr 1.3s ease-out forwards; }
 @keyframes hc-purr { 0% { opacity: 0; transform: translateY(6px); } 15%, 75% { opacity: 1; transform: none; } 100% { opacity: 0; transform: translateY(-6px); } }
 .hc-heart { position: absolute; bottom: 70%; margin-left: -7px; color: #ff5c8a; font-size: 18px; line-height: 1; pointer-events: none; opacity: 0; text-shadow: 0 1px 2px rgba(0, 0, 0, 0.25); animation: hc-heart 1s ease-out forwards; }
