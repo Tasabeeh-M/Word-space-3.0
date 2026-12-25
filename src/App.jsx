@@ -584,9 +584,9 @@ function RibbonMenu({ open, onToggle, trigger, title, triggerClass = 'ribbon-btn
   return (
     <>
       <button ref={btnRef} type="button" className={triggerClass + (open ? ' open' : '')} onClick={onToggle} title={title} aria-label={title} aria-haspopup="menu" aria-expanded={!!open} disabled={disabled} data-ribbon-menu>{trigger}</button>
-      {open && (
+      <Presence show={!!open}>{open && (
         <div className="ribbon-pop" role="menu" style={style} onMouseDown={(e) => { if (e.target.closest('button')) e.preventDefault() }}>{children}</div>
-      )}
+      )}</Presence>
     </>
   )
 }
@@ -1062,6 +1062,23 @@ function HomeCat({ onHide, size = CAT_SIZES.medium, movement = 'roam', place = '
       </div>
     </div>
   )
+}
+
+// Keeps a menu, sheet or dialog on screen for a moment after it closes, so it can animate out
+// instead of vanishing. The wrapper uses display: contents, so it never changes the layout.
+function Presence({ show, children, duration = 190 }) {
+  const [phase, setPhase] = useState(show ? 'open' : 'gone')
+  const [shown, setShown] = useState(show ? children : null)
+  if (show && phase !== 'open') setPhase('open')
+  if (!show && phase === 'open') setPhase('closing')
+  if (show && shown !== children) setShown(children)
+  useEffect(() => {
+    if (phase !== 'closing') return undefined
+    const t = setTimeout(() => setPhase('gone'), duration)
+    return () => clearTimeout(t)
+  }, [phase, duration])
+  if (!show && phase !== 'closing') return null
+  return <div className={show ? 'presence' : 'presence is-closing'} aria-hidden={!show || undefined}>{show ? children : shown}</div>
 }
 
 function App() {
@@ -2925,14 +2942,14 @@ function App() {
                           </span>
                           <span className="rail-profile-caret"><ChevronDown size={14} /></span>
                         </button>
-                        {profileMenuOpen && (
+                        <Presence show={profileMenuOpen}>{profileMenuOpen && (
                           <div className="kebab-dropdown rail-profile-dropdown">
                             <button onClick={() => setProfileMenuOpen(false)}>View profile</button>
                             <button onClick={() => setProfileMenuOpen(false)}>Account settings</button>
                             <div className="kebab-divider" />
                             <button onClick={() => setProfileMenuOpen(false)}>Sign out</button>
                           </div>
-                        )}
+                        )}</Presence>
                       </div>
 
                       <nav className="rail-nav">
@@ -3014,13 +3031,13 @@ function App() {
                   <main id="home-main" tabIndex={-1} className={['home-main', mobileSeg === 'folders' ? 'seg-folders' : '', selectionMode ? 'selecting' : ''].filter(Boolean).join(' ')} onTouchStart={(e) => { if (openSwipeRef.current && !e.target.closest('.swipe-wrap')) closeSwipe() }}>
                     <div className="m-top">
                       <h1 className="sr-only">{navLabel(navFilter, folders)}</h1>
-                      <div className="m-tabs" role="tablist" aria-label="Entries or folders">
+                      <div className={mobileSeg === 'folders' || isTrashView ? 'm-tabs on-right' : 'm-tabs'} role="tablist" aria-label="Entries or folders">
                         <button role="tab" aria-selected={mobileSeg === 'entries' && !isTrashView} className={mobileSeg === 'entries' && !isTrashView ? 'm-tab on' : 'm-tab'} onClick={() => { if (isTrashView) goToNav(NAV.ALL); setMobileSeg('entries') }}>Entries</button>
                         <button role="tab" aria-selected={mobileSeg === 'folders' || isTrashView} className={mobileSeg === 'folders' || isTrashView ? 'm-tab on' : 'm-tab'} onClick={() => { setMobileSeg('folders'); setGearOpen(false) }}>Folders</button>
                       </div>
                       <div className="m-gear-wrap" ref={gearRef}>
                         <button className="m-icon-btn" aria-label="Settings and more" aria-haspopup="true" aria-expanded={gearOpen} onClick={() => setGearOpen(o => !o)}><Settings size={19} /></button>
-                        {gearOpen && (
+                        <Presence show={gearOpen}>{gearOpen && (
                           <div className="kebab-dropdown m-gear-menu">
                             {mobileSeg !== 'folders' && <button onClick={() => { setSelectionMode(true); setSelectedIds(new Set()); setGearOpen(false) }}><CheckSquare size={16} /> Select entries</button>}
                             <button onClick={() => { triggerImport(); setGearOpen(false) }}><Upload size={16} /> Import file</button>
@@ -3042,7 +3059,7 @@ function App() {
                               </>
                             )}
                           </div>
-                        )}
+                        )}</Presence>
                       </div>
                     </div>
 
@@ -3168,7 +3185,7 @@ function App() {
                         </div>
                       </div>
 
-                      {selectionMoveOpen && (
+                      <Presence show={selectionMoveOpen}>{selectionMoveOpen && (
                         <div className="sheet-scrim" onClick={() => setSelectionMoveOpen(false)}>
                           <div className="sheet" role="dialog" aria-modal="true" aria-label="Move to folder" onClick={(e) => e.stopPropagation()}>
                             <div className="sheet-grab" aria-hidden="true" />
@@ -3192,9 +3209,9 @@ function App() {
                             </div>
                           </div>
                         </div>
-                      )}
+                      )}</Presence>
 
-                      {selectionMoreOpen && selectedIds.size === 1 && (
+                      <Presence show={selectionMoreOpen && selectedIds.size === 1}>{selectionMoreOpen && selectedIds.size === 1 && (
                         <div className="sheet-scrim" onClick={() => setSelectionMoreOpen(false)}>
                           <div className="sheet" role="dialog" aria-modal="true" aria-label="More actions" onClick={(e) => e.stopPropagation()}>
                             <div className="sheet-grab" aria-hidden="true" />
@@ -3206,7 +3223,7 @@ function App() {
                             </div>
                           </div>
                         </div>
-                      )}
+                      )}</Presence>
                       </>
                     ) : (
                       <div className="home-header">
@@ -3228,7 +3245,7 @@ function App() {
                           </div>
                           <div className="kebab-wrap" ref={kebabRef}>
                             <button className="kebab-btn" onClick={() => setKebabOpen(o => !o)} aria-label="More options"><MoreVertical size={16} /></button>
-                            {kebabOpen && (
+                            <Presence show={kebabOpen}>{kebabOpen && (
                               <div className="kebab-dropdown">
                                 <button onClick={() => { setSortMode('recent'); setKebabOpen(false) }}>Sort by date modified</button>
                                 <button onClick={() => { setSortMode('name'); setKebabOpen(false) }}>Sort by name</button>
@@ -3242,7 +3259,7 @@ function App() {
                                   </>
                                 )}
                               </div>
-                            )}
+                            )}</Presence>
                           </div>
                         </div>
                       </div>
@@ -3276,7 +3293,7 @@ function App() {
                         )}
                       </div>
                     ) : (
-                      <div className={viewMode === 'list' ? 'card-grid list' : 'card-grid'}>
+                      <div key={String(navFilter)} className={viewMode === 'list' ? 'card-grid list' : 'card-grid'}>
                         {visibleFiles.map(f => {
                           const selected = selectedIds.has(f.id)
                           const groupLabel = groupStarts.get(f.id)
@@ -3422,7 +3439,7 @@ function App() {
                       <button className="m-word-btn" onClick={() => { setMobileMore(false); setMobileRibbon(false); openFind(false) }} aria-label="Find in entry" title="Find in entry"><SearchIcon size={21} /></button>
                       <div className="m-word-more-wrap">
                         <button className="m-word-btn" onClick={() => { setMobileMore(o => !o); setMobileRibbon(false) }} aria-label="More" aria-haspopup="true" aria-expanded={mobileMore}><MoreVertical size={21} /></button>
-                        {mobileMore && (
+                        <Presence show={mobileMore}>{mobileMore && (
                           <div className="m-word-menu" role="menu">
                             <div className="m-menu-sec">Find</div>
                             <button role="menuitem" onClick={() => { setMobileMore(false); openFind(false) }}><SearchIcon size={17} /> Find in entry</button>
@@ -3467,7 +3484,7 @@ function App() {
                             <button role="menuitem" onClick={() => { downloadTxt(); setMobileMore(false) }}><Download size={17} /> Export as text</button>
                             <button role="menuitem" onClick={() => { exportDocx(); setMobileMore(false) }}><Download size={17} /> Export as Word</button>
                           </div>
-                        )}
+                        )}</Presence>
                       </div>
                     </div>
                   </div>
@@ -3537,7 +3554,7 @@ function App() {
                     </div>
 
                     {(!ribbonCollapsed || ribbonPeek) && (
-                      <div className="word-ribbon-body" id="ribbon-panel" role="tabpanel" aria-labelledby={`ribbon-tab-${tabNow}`} onMouseDown={keepSelection}>
+                      <div key={tabNow} className="word-ribbon-body" id="ribbon-panel" role="tabpanel" aria-labelledby={`ribbon-tab-${tabNow}`} onMouseDown={keepSelection}>
                         {tabNow === 'File' && (
                           <>
                             <div className="ribbon-group">
@@ -3954,7 +3971,7 @@ function App() {
                                   <span className="diary-photo-tape" aria-hidden="true" />
                                   <img src={(PHOTO_OPTIONS.find(p => p.id === active.photo) ?? PHOTO_OPTIONS[0]).src} alt="" />
                                 </button>
-                                {photoPickerOpen && (
+                                <Presence show={photoPickerOpen}>{photoPickerOpen && (
                                   <div className="diary-photo-menu">
                                     {PHOTO_OPTIONS.map(p => (
                                       <button key={p.id} className={active.photo === p.id ? 'diary-photo-option on' : 'diary-photo-option'} onClick={() => setActivePhoto(p.id)} title={p.label}>
@@ -3962,7 +3979,7 @@ function App() {
                                       </button>
                                     ))}
                                   </div>
-                                )}
+                                )}</Presence>
                               </div>
                             )}
                             {index === 0 && (
@@ -4042,7 +4059,7 @@ function App() {
                     {toast && <div className="toast" role="status" aria-live="polite">{toast}</div>}
                   </section>
 
-                  {isMobile && mobileRibbon && !readingView && !active.locked && (
+                  <Presence show={isMobile && mobileRibbon && !readingView && !active.locked}>{isMobile && mobileRibbon && !readingView && !active.locked && (
                     <div className="m-sheet" id="m-sheet" role="region" aria-label="Formatting">
                       <div className="m-sheet-head">
                         <div className="m-sheet-tabs" role="tablist" aria-label="Formatting sections">
@@ -4054,7 +4071,7 @@ function App() {
                         </div>
                         <button className="m-sheet-close" onMouseDown={(e) => e.preventDefault()} onClick={() => setMobileRibbon(false)} aria-label="Close formatting options"><ChevronDown size={22} /></button>
                       </div>
-                      <div className="m-sheet-body" role="tabpanel" onMouseDown={keepSelection}>
+                      <div key={mSheetTab} className="m-sheet-body" role="tabpanel" onMouseDown={keepSelection}>
                         {mSheetTab === 'Text' && (
                           <>
                             <div className="m-sec">
@@ -4239,7 +4256,7 @@ function App() {
                         )}
                       </div>
                     </div>
-                  )}
+                  )}</Presence>
 
                   {isMobile && readingView && (
                     <button className="m-read-exit" onClick={() => setReadingView(false)} aria-label="Exit reading view and edit"><PenLine size={18} /> Edit</button>
@@ -4276,7 +4293,7 @@ function App() {
 
               {appView === 'home' && isMobile && catOn && !selectionMode && <HomeCat onHide={() => toggleCat(false)} size={CAT_SIZES[catSize]} movement={catMove} place={catPlace} />}
 
-              {catSheetOpen && (
+              <Presence show={catSheetOpen}>{catSheetOpen && (
                 <div className="sheet-scrim bs-scrim cs-scrim" onClick={() => setCatSheetOpen(false)} onKeyDown={(e) => { if (e.key === 'Escape') { e.stopPropagation(); setCatSheetOpen(false) } }}>
                   <div className="sheet bs-sheet" role="dialog" aria-modal="true" aria-label="Home cat" onClick={(e) => e.stopPropagation()}>
                     <div className="sheet-grab" aria-hidden="true" />
@@ -4326,9 +4343,9 @@ function App() {
                     </div>
                   </div>
                 </div>
-              )}
+              )}</Presence>
 
-              {buddySheetOpen && (
+              <Presence show={buddySheetOpen}>{buddySheetOpen && (
                 <div className="sheet-scrim bs-scrim" onClick={() => setBuddySheetOpen(false)} onKeyDown={(e) => { if (e.key === 'Escape') { e.stopPropagation(); setBuddySheetOpen(false) } }}>
                   <div className="sheet bs-sheet" role="dialog" aria-modal="true" aria-label="Writing buddy" onClick={(e) => e.stopPropagation()}>
                     <div className="sheet-grab" aria-hidden="true" />
@@ -4359,9 +4376,9 @@ function App() {
                     </div>
                   </div>
                 </div>
-              )}
+              )}</Presence>
 
-              {themeSheetOpen && (
+              <Presence show={themeSheetOpen}>{themeSheetOpen && (
                 <div className="sheet-scrim th-scrim" onClick={() => setThemeSheetOpen(false)}>
                   <div className="sheet th-sheet" role="dialog" aria-modal="true" aria-label="Theme" onClick={(e) => e.stopPropagation()}>
                     <div className="sheet-grab" aria-hidden="true" />
@@ -4388,9 +4405,9 @@ function App() {
                     </div>
                   </div>
                 </div>
-              )}
+              )}</Presence>
 
-              {colorFolder && (
+              <Presence show={!!colorFolder}>{colorFolder && (
                 <div className="sheet-scrim fc-scrim" onClick={() => setColorFolderId(null)} onKeyDown={(e) => { if (e.key === 'Escape') { e.stopPropagation(); setColorFolderId(null) } }}>
                   <div className="sheet fc-sheet" role="dialog" aria-modal="true" aria-label={`Color for ${colorFolder.name}`} onClick={(e) => e.stopPropagation()}>
                     <div className="sheet-grab" aria-hidden="true" />
@@ -4415,9 +4432,9 @@ function App() {
                     </button>
                   </div>
                 </div>
-              )}
+              )}</Presence>
 
-              {dialog && (
+              <Presence show={!!dialog}>{dialog && (
                 <div className="dlg-backdrop" onMouseDown={(e) => { if (e.target === e.currentTarget) closeDialog(dialog.kind === 'confirm' ? false : null) }}>
                   <form
                     className="dlg"
@@ -4464,7 +4481,7 @@ function App() {
                     </div>
                   </form>
                 </div>
-              )}
+              )}</Presence>
             </div>
           </div>
         </div>
@@ -8760,6 +8777,120 @@ mark.search-hit { background: rgba(250, 204, 21, 0.55); color: inherit; border-r
 .bs-size-pic { display: block; flex: none; background-repeat: no-repeat; background-position: 0 0; }
 @media (max-width: 340px) { .bs-size { gap: 6px; padding: 0; } .bs-size-opt { min-height: 76px; font-size: 12.5px; } .bs-row-sub { font-size: 12px; } }
 @media (prefers-reduced-motion: reduce) { .bs-switch, .bs-switch > span, .bs-group { transition: none; } }
+
+/* ================= MOTION: smooth screens, menus and taps ================= */
+.app { --ease-out: cubic-bezier(0.22, 1, 0.36, 1); --ease-in: cubic-bezier(0.55, 0, 0.75, 0.2); --ease-spring: cubic-bezier(0.34, 1.4, 0.64, 1); }
+.presence { display: contents; }
+.presence.is-closing > * { pointer-events: none; }
+
+/* moving between home and an entry: the entry slides in, home slides back */
+@keyframes ws-screen-in { from { opacity: 0; transform: translate3d(0, 10px, 0); } to { opacity: 1; transform: none; } }
+@keyframes ws-push-in { from { opacity: 0; transform: translate3d(34px, 0, 0); } to { opacity: 1; transform: none; } }
+@keyframes ws-pop-in { from { opacity: 0; transform: translate3d(-26px, 0, 0); } to { opacity: 1; transform: none; } }
+.device.is-desktop .editor-layout { animation: ws-screen-in 0.32s var(--ease-out) backwards; }
+.device.is-desktop .home-layout { animation: ws-fade 0.26s var(--ease-out) backwards; }
+.device.is-mobile .editor-layout { animation: ws-push-in 0.34s var(--ease-out) backwards; }
+.device.is-mobile .home-layout { animation: ws-pop-in 0.3s var(--ease-out) backwards; }
+
+/* changing list (All entries, Favorites, a folder...) and switching Entries / Folders on the phone */
+@keyframes ws-swap-in { from { opacity: 0; transform: translate3d(0, 8px, 0); } to { opacity: 1; transform: none; } }
+@keyframes ws-seg-right { from { opacity: 0; transform: translate3d(22px, 0, 0); } to { opacity: 1; transform: none; } }
+@keyframes ws-seg-left { from { opacity: 0; transform: translate3d(-22px, 0, 0); } to { opacity: 1; transform: none; } }
+.card-grid { animation: ws-swap-in 0.28s var(--ease-out) backwards; }
+.note-card { animation: ws-rise 0.34s var(--ease-out) backwards; }
+:where(.device.is-mobile) .home-main:not(.seg-folders) .card-grid { animation: ws-seg-left 0.3s var(--ease-out) backwards; }
+:where(.device.is-mobile) .seg-folders .m-folders { animation: ws-seg-right 0.3s var(--ease-out) backwards; }
+.mf-quick-item, .mf-line { animation: ws-rise 0.32s var(--ease-out) backwards; }
+.mf-quick-item:nth-child(2), .mf-line:nth-child(2) { animation-delay: 0.03s; }
+.mf-quick-item:nth-child(3), .mf-line:nth-child(3) { animation-delay: 0.06s; }
+.mf-quick-item:nth-child(4), .mf-line:nth-child(4) { animation-delay: 0.09s; }
+.mf-line:nth-child(n+5) { animation-delay: 0.12s; }
+
+/* Entries / Folders tabs: the underline slides across instead of jumping */
+:where(.device.is-mobile) .m-tabs { position: relative; }
+:where(.device.is-mobile) .m-tab, :where(.device.is-mobile) .m-tab.on { border-bottom-color: transparent; transition: color 0.2s ease; }
+:where(.device.is-mobile) .m-tabs::after {
+  content: ''; position: absolute; left: 0; bottom: -1px; width: 50%; height: 2px; border-radius: 2px;
+  background: var(--m-tab-ink, var(--text)); transform: translateX(0); transition: transform 0.32s var(--ease-out);
+}
+:where(.device.is-mobile) .m-tabs.on-right::after { transform: translateX(100%); }
+:where(.device.is-mobile) .app.diary .m-tabs { --m-tab-ink: #fdf3ec; }
+:where(.device.is-mobile) .app.diary .m-tab.on { border-bottom-color: transparent; }
+.device.is-mobile .app.cloud .m-tabs::after { display: none; }
+.device.is-mobile .app.cloud .m-tab { transition: background-color 0.22s ease, color 0.22s ease, box-shadow 0.22s ease; }
+
+/* editor ribbon tabs and the phone formatting tabs: the new panel fades in */
+@keyframes ws-panel-in { from { opacity: 0; transform: translate3d(0, 4px, 0); } to { opacity: 1; transform: none; } }
+.word-ribbon-body, .m-sheet-body { animation: ws-panel-in 0.22s var(--ease-out) backwards; }
+
+/* menus pop open from their button and shrink away when they close */
+@keyframes ws-menu-in { from { opacity: 0; transform: translateY(-6px) scale(0.96); } to { opacity: 1; transform: none; } }
+@keyframes ws-menu-out { from { opacity: 1; transform: none; } to { opacity: 0; transform: translateY(-4px) scale(0.97); } }
+.kebab-dropdown, .card-submenu, .ribbon-pop, :where(.device.is-mobile) .m-word-menu { animation: ws-menu-in 0.2s var(--ease-out); }
+:where(.device.is-mobile) .m-word-menu { transform-origin: top right; }
+.ribbon-pop { transform-origin: top left; }
+.presence.is-closing > .kebab-dropdown, .presence.is-closing > .card-submenu, .presence.is-closing > .ribbon-pop, .presence.is-closing > .m-word-menu,
+.presence.is-closing > .photo-picker, .presence.is-closing > [role="menu"] { animation: ws-menu-out 0.16s var(--ease-in) forwards; }
+
+/* bottom sheets glide up, and back down when closed */
+@keyframes ws-sheet-up { from { transform: translate3d(0, 100%, 0); } to { transform: none; } }
+@keyframes ws-sheet-down { from { transform: none; opacity: 1; } to { transform: translate3d(0, 60%, 0); opacity: 0; } }
+@keyframes ws-fade-out { from { opacity: 1; } to { opacity: 0; } }
+@keyframes ws-pop { from { opacity: 0; transform: scale(0.94) translateY(8px); } to { opacity: 1; transform: none; } }
+@keyframes ws-pop-out { from { opacity: 1; transform: none; } to { opacity: 0; transform: scale(0.96) translateY(6px); } }
+.sheet-scrim { animation: sheet-fade 0.24s ease-out; }
+.sheet { animation: ws-sheet-up 0.38s var(--ease-out); }
+.presence.is-closing > .sheet-scrim { animation: ws-fade-out 0.19s ease-in forwards; }
+.presence.is-closing > .sheet-scrim > .sheet { animation: ws-sheet-down 0.19s var(--ease-in) forwards; }
+@media (min-width: 700px) {
+  .sheet { animation: ws-pop 0.26s var(--ease-out); }
+  .presence.is-closing > .sheet-scrim > .sheet { animation: ws-pop-out 0.17s var(--ease-in) forwards; }
+}
+.device.is-mobile .m-sheet { animation: ws-sheet-up 0.34s var(--ease-out); }
+.device.is-mobile .presence.is-closing > .m-sheet { z-index: 0; animation: ws-sheet-down 0.17s var(--ease-in) forwards; }
+
+/* dialogs */
+.dlg-backdrop { animation: sheet-fade 0.2s ease-out; }
+.dlg { animation: ws-pop 0.26s var(--ease-out); }
+.presence.is-closing > .dlg-backdrop { animation: ws-fade-out 0.17s ease-in forwards; }
+.presence.is-closing > .dlg-backdrop > .dlg { animation: ws-pop-out 0.17s var(--ease-in) forwards; }
+
+/* toasts spring in */
+.toast { animation: ws-pop 0.3s var(--ease-spring); }
+
+/* taps and clicks: buttons give a little press */
+.app .m-icon-btn, .app .m-pill-btn, .app .m-btn, .app .dlg-btn, .app .fc-done, .app .fc-auto, .app .th-card, .app .fc-swatch,
+.app .word-return-btn, .app .kebab-btn, .app .folder-add-btn, .app .new-page-btn, .app .zoom-btn, .app .selection-action, .app .selection-cancel,
+.app .m-sheet-close, .app .m-tab, .app .rail-profile, .app .sheet-row, .app .mf-row, .app .rail-nav-item {
+  -webkit-tap-highlight-color: transparent; touch-action: manipulation;
+  transition: background-color 0.18s ease, color 0.18s ease, border-color 0.18s ease, box-shadow 0.2s ease, opacity 0.18s ease, transform 0.18s var(--ease-out);
+}
+.app .m-icon-btn:active:not(:disabled), .app .m-pill-btn:active:not(:disabled), .app .m-btn:active:not(:disabled), .app .dlg-btn:active:not(:disabled),
+.app .fc-done:active, .app .fc-auto:active, .app .th-card:active, .app .fc-swatch:active, .app .word-return-btn:active, .app .kebab-btn:active,
+.app .folder-add-btn:active, .app .new-page-btn:active, .app .zoom-btn:active:not(:disabled), .app .selection-action:active:not(:disabled),
+.app .selection-cancel:active, .app .m-sheet-close:active { transform: scale(0.94); }
+.app .rail-nav-item:active, .app .sheet-row:active:not(:disabled), .app .mf-row:active, .app .rail-profile:active,
+.app .m-word-menu button:active, .app .kebab-dropdown button:active, .app .ribbon-pop-item:active { transform: scale(0.98); }
+.app .fab-new-note { transition: transform 0.24s var(--ease-spring), box-shadow 0.22s ease, background-color 0.18s ease; }
+.app .fab-new-note:hover { transform: translateY(-2px); }
+.app .fab-new-note:active { transform: scale(0.94); }
+@keyframes ws-fab-in { from { opacity: 0; transform: translateY(18px) scale(0.9); } to { opacity: 1; transform: none; } }
+.home-main:not(.seg-folders) .fab-new-note { animation: ws-fab-in 0.42s var(--ease-spring) 0.08s backwards; }
+
+/* side menu: labels fade as it opens and closes */
+.rail { transition: width 0.28s var(--ease-out); }
+.rail-nav-label, .rail-nav-count, .rail-profile-info { transition: opacity 0.2s ease; }
+
+/* keyboard users always see where they are */
+.app :focus-visible { outline-offset: 2px; }
+.app button:focus-visible, .app [role="tab"]:focus-visible, .app a:focus-visible { outline: 2px solid var(--accent, #6366f1); }
+
+/* scrolling */
+.home-main, .rail-scroll, .sheet-list, .m-sheet-body { scroll-behavior: smooth; }
+
+@media (prefers-reduced-motion: reduce) {
+  .app *, .app *::before, .app *::after { animation-duration: 0.01ms !important; animation-delay: 0s !important; transition-duration: 0.01ms !important; scroll-behavior: auto !important; }
+}
 
 `
 
